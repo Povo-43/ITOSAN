@@ -16,6 +16,7 @@ const roomInfoEl = document.getElementById('room-info');
 const participantCountEl = document.getElementById('participant-count');
 const participantsListEl = document.getElementById('participants-list');
 const muteBtn = document.getElementById('mute-btn');
+const micLabelEl = document.getElementById('mic-label');
 const micIndicator = document.getElementById('mic-indicator');
 const micStatusEl = document.getElementById('mic-status');
 const leaveBtn = document.getElementById('leave-btn');
@@ -28,13 +29,13 @@ const selfVolume = document.getElementById('self-volume');
 let isMuted = false;
 let myVolume = 100;
 let localStream = null;
-const participants = new Map(); // participantId -> { nickname, isMuted, socketId, volume }
-const blockedParticipants = new Set(); // ブロックした participantId の集合
-const peerConnections = new Map(); // participantId -> RTCPeerConnection
-const dataChannels = new Map(); // participantId -> RTCDataChannel (P2P チャット用)
-const remoteAudioElements = new Map(); // participantId -> HTMLAudioElement
+const participants = new Map();
+const blockedParticipants = new Set();
+const peerConnections = new Map();
+const dataChannels = new Map();
+const remoteAudioElements = new Map();
 
-// --- WebRTC 設定 (STUN 公開サーバー; TURN は coturn 必要に応じて) ---
+// --- WebRTC 設定 ---
 const iceConfig = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -42,7 +43,6 @@ const iceConfig = {
   ],
 };
 
-// socketId から participantId を逆引き
 function findParticipantIdBySocketId(socketId) {
   for (const [pid, p] of participants.entries()) {
     if (p.socketId === socketId) return pid;
@@ -50,14 +50,12 @@ function findParticipantIdBySocketId(socketId) {
   return null;
 }
 
-// --- WebRTC 初期化 (マイクアクセス) ---
+// --- WebRTC 初期化 ---
 async function initWebRTC() {
   try {
     localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-    const audioTrack = localStream.getAudioTracks()[0];
-    audioTrack.enabled = !isMuted;
+    localStream.getAudioTracks()[0].enabled = !isMuted;
     updateMuteUI();
-    console.log('[webrtc] local stream ready');
   } catch (err) {
     console.error('[webrtc] mic access error:', err);
     alert('マイクの利用許可が得られませんでした。マイクなしで参加します。');
@@ -66,92 +64,57 @@ async function initWebRTC() {
 
 // --- PeerConnection 作成 ---
 function createPeerConnection(pid, isInitiator) {
-  if (peerConnections.has(pid)) {
-    return peerConnections.get(pid);
-  }
+  if (peerConnections.has(pid)) return peerConnections.get(pid);
 
   const pc = new RTCPeerConnection(iceConfig);
 
-  // ローカルトラックを追加 (音声のみ)
   if (localStream) {
-    localStream.getTracks().forEach((track) => {
-      pc.addTrack(track, localStream);
-    });
+    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
   }
 
-  // データチャンネル作成 (P2P チャット)
   if (isInitiator) {
     const dc = pc.createDataChannel('chat', { negotiated: false });
     setupDataChannel(dc, pid);
   }
 
-  // リモートデータチャンネル受信
-  pc.ondatachannel = (event) => {
-    const dc = event.channel;
-    setupDataChannel(dc, pid);
-  };
-
-  // リモートストリーム受信 -> 音声再生
+  pc.ondatachannel = (event) => setupDataChannel(event.channel, pid);
   pc.ontrack = (event) => {
     const [remoteStream] = event.streams;
-    if (remoteStream) {
-      playRemoteAudio(pid, remoteStream);
-    }
+    if (remoteStream) playRemoteAudio(pid, remoteStream);
   };
 
-  // ICE 候補 -> シグナリング経由で相手に送信
   pc.onicecandidate = (event) => {
     if (event.candidate) {
       const p = participants.get(pid);
-      if (p && p.socketId) {
-        socket.emit('ice-candidate', {
-          targetSocketId: p.socketId,
-          candidate: event.candidate,
-        });
-      }
+      if (p && p.socketId) socket.emit('ice-candidate', { targetSocketId: p.socketId, candidate: event.candidate });
     }
   };
 
-  // 接続状態変更
-  pc.oniceconnectionstatechange = () => {
-    updateConnectionStatus(pid, pc.iceConnectionState);
-  };
+  pc.oniceconnectionstatechange = () => updateConnectionStatus(pid, pc.iceConnectionState);
 
   peerConnections.set(pid, pc);
 
-  // 発信側なら Offer を作成
   if (isInitiator) {
-    pc
-      .createOffer()
+    pc.createOffer()
       .then((offer) => pc.setLocalDescription(offer))
       .then(() => {
         setTimeout(() => {
           const p = participants.get(pid);
           if (p && p.socketId && pc.signalingState === 'stable') {
-            socket.emit('offer', {
-              targetSocketId: p.socketId,
-              offer: pc.localDescription,
-            });
+            socket.emit('offer', { targetSocketId: p.socketId, offer: pc.localDescription });
           }
         }, 800);
-      })
-      .catch((err) => console.error('[webrtc] createOffer error:', err));
+      });
   }
 
   return pc;
 }
 
-// --- データチャンネル設定 (P2P チャット) ---
+// --- データチャンネル ---
 function setupDataChannel(dc, pid) {
-  dc.onopen = () => {
-    console.log('[dataclass] open:', pid);
-    updateChatSendButtonState();
-  };
-
+  dc.onopen = () => updateChatSendButtonState();
   dc.onmessage = (event) => {
-    // ブロック済み参加者からのメッセージは無視
     if (blockedParticipants.has(pid)) return;
-
     try {
       const msg = JSON.parse(event.data);
       if (msg.type === 'chat') {
@@ -162,37 +125,21 @@ function setupDataChannel(dc, pid) {
       appendChatMessage(participants.get(pid)?.nickname || pid, event.data, Date.now(), false);
     }
   };
-
-  dc.onclose = () => {
-    console.log('[dataclass] close:', pid);
-    dataChannels.delete(pid);
-    updateChatSendButtonState();
-  };
-
-  dc.onerror = (err) => {
-    console.error('[dataclass] error:', err);
-  };
-
+  dc.onclose = () => { dataChannels.delete(pid); updateChatSendButtonState(); };
   dataChannels.set(pid, dc);
 }
 
-// --- リモート音声再生 ---
+// --- 音声再生 ---
 function playRemoteAudio(pid, stream) {
   let audioEl = remoteAudioElements.get(pid);
   if (!audioEl) {
     audioEl = new Audio();
     audioEl.autoplay = true;
     audioEl.setAttribute('playsinline', '');
-    audioEl.muted = false;
     remoteAudioElements.set(pid, audioEl);
   }
   audioEl.srcObject = stream;
-  // ブロック済み参加者は音量 0
-  if (blockedParticipants.has(pid)) {
-    audioEl.volume = 0;
-  } else {
-    updateRemoteVolume(pid);
-  }
+  updateRemoteVolume(pid);
 }
 
 function updateRemoteVolume(pid) {
@@ -203,58 +150,47 @@ function updateRemoteVolume(pid) {
   }
 }
 
-// --- 接続状態表示更新 ---
+// --- 接続状態 ---
 function updateConnectionStatus(pid, state) {
   const card = document.getElementById(`participant-${pid}`);
   if (!card) return;
-  const statusDot = card.querySelector('.w-2.h-2');
-  const statusText = card.querySelector('.text-xs.text-slate-500');
-  let colorClass = 'bg-slate-400';
-  let text = '不明';
+  const dot = card.querySelector('.status-dot');
+  const text = card.querySelector('.status-text');
+  let color = 'bg-slate-400';
+  let label = state;
   switch (state) {
-    case 'connected':
-      colorClass = 'bg-green-500';
-      text = '接続中';
-      break;
-    case 'connecting':
-      colorClass = 'bg-yellow-500 animate-pulse';
-      text = '接続中...';
-      break;
-    case 'closed':
-    case 'failed':
-      colorClass = 'bg-red-500';
-      text = '切断';
-      break;
-    default:
-      colorClass = 'bg-slate-400';
-      text = state;
+    case 'connected': color = 'bg-green-500'; label = '接続中'; break;
+    case 'connecting': color = 'bg-yellow-500'; label = '接続中...'; break;
+    case 'closed': case 'failed': color = 'bg-red-500'; label = '切断'; break;
   }
-  if (statusDot) statusDot.className = `w-2 h-2 rounded-full ${colorClass}`;
-  if (statusText) statusText.textContent = text;
+  if (dot) dot.className = `status-dot w-2 h-2 rounded-full ${color}`;
+  if (text) text.textContent = label;
 }
 
-// --- ミュート UI 更新 ---
+// --- ミュート ---
 function updateMuteUI() {
-  micIndicator.classList.toggle('bg-green-500', !isMuted);
-  micIndicator.classList.toggle('bg-slate-400', isMuted);
-  micIndicator.classList.toggle('animate-pulse', !isMuted);
-  micStatusEl.textContent = isMuted ? 'ミュート中' : 'マイクON';
-  muteBtn.classList.toggle('bg-indigo-600', !isMuted);
-  muteBtn.classList.toggle('bg-slate-400', isMuted);
-
+  micIndicator.className = `w-2 h-2 rounded-full ${isMuted ? 'bg-slate-400' : 'bg-green-500'}`;
+  micStatusEl.textContent = isMuted ? 'ミュート中' : '接続中';
+  micLabelEl.textContent = isMuted ? 'ミュート' : 'マイクON';
+  muteBtn.className = `btn btn-sm ${isMuted ? 'btn-secondary' : 'btn-secondary'}`;
   if (localStream) {
-    const track = localStream.getAudioTracks()[0];
-    if (track) track.enabled = !isMuted;
+    localStream.getAudioTracks()[0].enabled = !isMuted;
   }
 }
 
-// --- チャット送信ボタンの有効/無効 ---
+// --- チャット送信ボタン ---
 function updateChatSendButtonState() {
   const hasOpenDC = Array.from(dataChannels.values()).some((dc) => dc.readyState === 'open');
   chatSend.disabled = chatInput.value.trim().length === 0 || !hasOpenDC;
 }
 
 // --- UI ヘルパー ---
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str;
+  return div.innerHTML;
+}
+
 function addParticipantCard(p) {
   participants.set(p.id, {
     nickname: p.nickname || `ゲスト${p.guestId.slice(0, 4)}`,
@@ -267,116 +203,68 @@ function addParticipantCard(p) {
 
 function renderParticipantCard(id) {
   const existing = document.getElementById(`participant-${id}`);
-  if (existing) {
-    updateParticipantCard(id);
-    return;
-  }
+  if (existing) { updateParticipantCard(id); return; }
 
   const p = participants.get(id);
   if (!p) return;
-
   const isMe = id === participantId;
   const isBlocked = blockedParticipants.has(id);
 
   const card = document.createElement('div');
   card.id = `participant-${id}`;
-  card.className = 'participant-card bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center gap-3';
+  card.className = 'border border-slate-200 bg-white rounded p-2 mb-2 flex items-center justify-between';
 
   card.innerHTML = `
-    <div class="flex-1 min-w-0">
-      <div class="flex items-center gap-2">
-        <span class="font-medium text-slate-900 text-sm truncate">${escapeHtml(
-          p.nickname
-        )}</span>
-        ${isMe ? '<span class="text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded">自分</span>' : ''}
-        ${p.isMuted ? '<span class="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded">ミュート</span>' : ''}
-        ${isBlocked ? '<span class="text-xs bg-red-100 text-red-700 px-2 py-0.5 rounded">ブロック済み</span>' : ''}
-      </div>
-      <div class="flex items-center gap-2 mt-1">
-        <span class="w-2 h-2 rounded-full ${p.isMuted ? 'bg-slate-400' : 'bg-green-500'}"></span>
-        <span class="text-xs text-slate-500">${p.isMuted ? 'ミュート中' : '接続中'}</span>
-      </div>
+    <div class="flex-1 min-w-0 flex items-center gap-2">
+      <span class="text-sm text-slate-900 truncate">${escapeHtml(p.nickname)}</span>
+      ${isMe ? '<span class="text-xs bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded">自分</span>' : ''}
+      ${p.isMuted ? '<span class="text-xs bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded">ミュート</span>' : ''}
+      ${isBlocked ? '<span class="text-xs bg-red-100 text-red-700 px-1.5 py-0.5 rounded">ブロック済み</span>' : ''}
     </div>
-
-    ${isMe ? '' : `
     <div class="flex items-center gap-2">
-      <label class="text-xs text-slate-500">音量</label>
-      <input
-        type="range"
-        min="0"
-        max="100"
-        value="${isBlocked ? 0 : 100}"
-        class="w-20 range-slider accent-indigo-600 participant-volume"
-        data-participant-id="${id}"
-        ${isBlocked ? 'disabled' : ''}
-      />
+      <div class="flex items-center gap-1">
+        <span class="status-dot w-2 h-2 rounded-full ${p.isMuted || isBlocked ? 'bg-slate-400' : 'bg-green-500'}"></span>
+        <span class="status-text text-xs text-slate-500">${p.isMuted ? 'ミュート中' : isBlocked ? 'ブロック済み' : '接続中'}</span>
+      </div>
+      ${!isMe ? `
+      <div class="flex flex-col items-center gap-1">
+        <label class="text-xs text-slate-500">音量</label>
+        <input type="range" min="0" max="100" value="${isBlocked ? 0 : 100}" class="range-slider w-16 participant-volume" data-participant-id="${id}" ${isBlocked ? 'disabled' : ''} />
+      </div>
+      <div class="flex gap-1">
+        <button class="report-btn btn btn-sm btn-secondary" data-participant-id="${id}">通報</button>
+        <button class="block-btn btn btn-sm ${isBlocked ? 'btn-danger' : 'btn-secondary'}" data-participant-id="${id}">${isBlocked ? '解除' : 'ブロック'}</button>
+      </div>
+      ` : ''}
     </div>
-
-    <div class="flex gap-1 mt-2">
-      <button
-        class="report-btn flex-1 px-2 py-1.5 bg-red-50 text-red-600 text-xs rounded border border-red-200 hover:bg-red-100 transition-colors"
-        data-participant-id="${id}"
-      >
-        通報
-      </button>
-      <button
-        class="block-btn flex-1 px-2 py-1.5 ${isBlocked ? 'bg-red-100 text-red-600' : 'bg-slate-50 text-slate-600'} text-xs rounded border border-slate-200 hover:bg-slate-100 transition-colors"
-        data-participant-id="${id}"
-      >
-        ${isBlocked ? 'ブロック解除' : 'ブロック'}
-      </button>
-    </div>
-    `}
   `;
 
   participantsListEl.appendChild(card);
 
-  // 通報ボタン
-  const reportBtn = card.querySelector('.report-btn');
-  reportBtn.addEventListener('click', () => {
-    const reason = prompt('通報理由を入力してください：');
-    if (reason && reason.trim()) {
-      socket.emit('report', { reportedId: id, reason: reason.trim() });
-      socket.once('report-sent', () => {
-        alert('通報を受け付けました。');
-      });
-    }
-  });
-
-  // ブロックボタン
-  const blockBtn = card.querySelector('.block-btn');
-  blockBtn.addEventListener('click', () => {
-    if (isBlocked) {
-      // ブロック解除
-      blockedParticipants.delete(id);
-      socket.emit('block', { blockedId: id }); // サーバー側では重複 insert 防止のため、ここでは解除通知のみ
-      updateParticipantCard(id);
-      updateRemoteVolume(id);
-      const audioEl = remoteAudioElements.get(id);
-      if (audioEl) audioEl.volume = participants.get(id)?.volume / 100 || 1;
-      appendSystemMessage(`${p.nickname} のブロックを解除しました`);
-    } else {
-      // ブロック
-      blockedParticipants.add(id);
-      socket.emit('block', { blockedId: id });
-      updateParticipantCard(id);
-      updateRemoteVolume(id);
-      const audioEl = remoteAudioElements.get(id);
-      if (audioEl) audioEl.volume = 0;
-      appendSystemMessage(`${p.nickname} をブロックしました`);
-    }
-    updateChatSendButtonState();
-  });
-
   if (!isMe) {
-    const volInput = card.querySelector('.participant-volume');
-    volInput.addEventListener('input', (e) => {
+    card.querySelector('.report-btn').addEventListener('click', () => {
+      const reason = prompt('通報理由を入力してください：');
+      if (reason && reason.trim()) {
+        socket.emit('report', { reportedId: id, reason: reason.trim() });
+        socket.once('report-sent', () => alert('通報を受け付けました。'));
+      }
+    });
+    card.querySelector('.block-btn').addEventListener('click', () => {
+      if (isBlocked) {
+        blockedParticipants.delete(id);
+        socket.emit('block', { blockedId: id });
+      } else {
+        blockedParticipants.add(id);
+        socket.emit('block', { blockedId: id });
+      }
+      updateParticipantCard(id);
+      updateRemoteVolume(id);
+      updateChatSendButtonState();
+    });
+    card.querySelector('.participant-volume').addEventListener('input', (e) => {
       const vol = parseInt(e.target.value, 10);
       const p2 = participants.get(id);
-      if (p2) {
-        p2.volume = vol;
-        updateRemoteVolume(id);
-      }
+      if (p2) { p2.volume = vol; updateRemoteVolume(id); }
     });
   }
 }
@@ -386,69 +274,40 @@ function updateParticipantCard(id) {
   if (!card) return;
   const p = participants.get(id);
   if (!p) return;
-
   const isBlocked = blockedParticipants.has(id);
-
-  const nicknameEl = card.querySelector('.font-medium');
-  const muteBadge = card.querySelector('.bg-amber-100');
-  const blockedBadge = card.querySelector('.bg-red-100');
-  const statusDot = card.querySelector('.w-2.h-2');
-  const statusText = card.querySelector('.text-xs.text-slate-500');
   const blockBtn = card.querySelector('.block-btn');
   const volInput = card.querySelector('.participant-volume');
+  const dot = card.querySelector('.status-dot');
+  const text = card.querySelector('.status-text');
 
-  if (nicknameEl) nicknameEl.textContent = escapeHtml(p.nickname);
-  if (muteBadge) {
-    muteBadge.textContent = p.isMuted ? 'ミュート' : '';
-    muteBadge.style.display = p.isMuted ? 'inline' : 'none';
-  }
-  if (blockedBadge) {
-    blockedBadge.textContent = isBlocked ? 'ブロック済み' : '';
-    blockedBadge.style.display = isBlocked ? 'inline' : 'none';
-  }
-  if (statusDot) {
-    statusDot.className = `w-2 h-2 rounded-full ${p.isMuted || isBlocked ? 'bg-slate-400' : 'bg-green-500'}`;
-  }
-  if (statusText) statusText.textContent = p.isMuted ? 'ミュート中' : isBlocked ? 'ブロック済み' : '接続中';
   if (blockBtn) {
-    blockBtn.textContent = isBlocked ? 'ブロック解除' : 'ブロック';
-    blockBtn.className = `flex-1 px-2 py-1.5 text-xs rounded border transition-colors ${isBlocked ? 'bg-red-100 text-red-600 border-red-200' : 'bg-slate-50 text-slate-600 border-slate-200'}`;
+    blockBtn.textContent = isBlocked ? '解除' : 'ブロック';
+    blockBtn.className = `btn btn-sm ${isBlocked ? 'btn-danger' : 'btn-secondary'}`;
   }
-  if (volInput) {
-    volInput.value = isBlocked ? 0 : p.volume;
-    volInput.disabled = isBlocked;
-  }
+  if (volInput) { volInput.value = isBlocked ? 0 : p.volume; volInput.disabled = isBlocked; }
+  if (dot) dot.className = `status-dot w-2 h-2 rounded-full ${p.isMuted || isBlocked ? 'bg-slate-400' : 'bg-green-500'}`;
+  if (text) text.textContent = p.isMuted ? 'ミュート中' : isBlocked ? 'ブロック済み' : '接続中';
 }
 
 function updateParticipantCount(count) {
-  participantCountEl.textContent = `(${count})`;
-  const emptyMsg = participantsListEl.querySelector('.text-center.text-slate-400');
+  participantCountEl.textContent = count + '人';
+  const emptyMsg = participantsListEl.querySelector('.text-center');
   if (count > 0 && emptyMsg) emptyMsg.remove();
   if (count === 0 && !emptyMsg) {
     const div = document.createElement('div');
-    div.className = 'text-center text-slate-400 text-sm py-10';
+    div.className = 'text-center text-xs text-slate-400 py-10';
     div.textContent = '参加者がいません';
     participantsListEl.appendChild(div);
   }
 }
 
-function escapeHtml(str) {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
-}
-
-// --- チャット (P2P DataChannel) ---
 function appendChatMessage(name, text, timestamp, isMe) {
   const div = document.createElement('div');
   div.className = `flex ${isMe ? 'justify-end' : 'justify-start'} mb-1`;
-  const time = new Date(timestamp).toLocaleTimeString('ja-JP', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const time = new Date(timestamp).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
   div.innerHTML = `
-    <div class="max-w-[80%] ${isMe ? 'bg-indigo-100 text-indigo-900' : 'bg-slate-100 text-slate-900'} p-2.5 rounded-lg rounded-${isMe ? 'tl-tr-bl' : 'tr-tl-br'} text-sm">
-      <div class="flex items-center gap-1 mb-1">
+    <div class="max-w-[80%] ${isMe ? 'bg-indigo-100 text-indigo-900' : 'bg-slate-100 text-slate-900'} px-2.5 py-1.5 rounded text-sm">
+      <div class="flex items-center gap-1 mb-0.5">
         <span class="font-semibold text-xs">${escapeHtml(name)}</span>
         <span class="text-[10px] opacity-60">${time}</span>
       </div>
@@ -462,53 +321,19 @@ function appendChatMessage(name, text, timestamp, isMe) {
 function appendSystemMessage(text) {
   const div = document.createElement('div');
   div.className = 'text-center my-2';
-  div.innerHTML = `<span class="text-[10px] text-slate-400 bg-slate-100 px-2 py-0.5 rounded-full">${escapeHtml(text)}</span>`;
+  div.innerHTML = `<span class="text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded-full">${escapeHtml(text)}</span>`;
   chatMessages.appendChild(div);
   chatMessages.scrollTop = chatMessages.scrollHeight;
 }
 
-function sendChatMessage() {
-  const text = chatInput.value.trim();
-  if (!text) return;
-
-  const msg = JSON.stringify({ type: 'chat', text, timestamp: Date.now() });
-
-  // 全オープン DataChannel にブロードキャスト (P2P)
-  let sent = 0;
-  for (const [pid, dc] of dataChannels.entries()) {
-    // ブロック済み相手にも送信するが、相手側で無視される (一方的なブロック)
-    if (dc.readyState === 'open') {
-      dc.send(msg);
-      sent++;
-    }
-  }
-
-  // 自分にも表示
-  appendChatMessage('自分', text, Date.now(), true);
-  chatInput.value = '';
-  updateChatSendButtonState();
-}
-
-chatInput.addEventListener('input', updateChatSendButtonState);
-
-// --- Socket.io イベントハンドラ (シグナリング専用) ---
-
+// --- Socket.io ---
 socket.on('connect', () => {
-  console.log('[room] connected:', socket.id);
-  socket.emit('join', {
-    guestId,
-    nickname: myNickname,
-    gender: '',
-    age: '',
-    category: '',
-    mode: '',
-  });
+  socket.emit('join', { guestId, nickname: myNickname, gender: '', age: '', category: '', mode: '' });
   initWebRTC();
 });
 
 socket.on('joined', (data) => {
-  roomInfoEl.textContent = `ルームID: ${data.roomId} / カテゴリ: ${data.category} / モード: ${data.mode}`;
-  console.log('[room] joined:', data);
+  roomInfoEl.textContent = `ルームID: ${data.roomId} / ${data.category} / ${data.mode}`;
 });
 
 socket.on('participants-list', (data) => {
@@ -519,164 +344,89 @@ socket.on('participants-list', (data) => {
 });
 
 socket.on('participant-joined', (data) => {
-  const p = data.participant;
-  addParticipantCard(p);
-  updateParticipantCount(
-    participantsListEl.querySelectorAll('.participant-card').length
-  );
-  appendSystemMessage(`${p.nickname || p.guestId} が参加しました`);
-
-  // WebRTC: 新参加者との接続を張る (自分から Offer を送る)
-  createPeerConnection(p.id, true);
+  addParticipantCard(data.participant);
+  updateParticipantCount(participantsListEl.querySelectorAll('#participant-').length > 0 ? participantsListEl.children.length : data.participants.length);
+  appendSystemMessage(`${data.participant.nickname || data.participant.guestId} が参加しました`);
+  createPeerConnection(data.participant.id, true);
 });
 
 socket.on('participant-left', (data) => {
   const card = document.getElementById(`participant-${data.participantId}`);
   if (card) card.remove();
-
-  // WebRTC 接続をクローズ
   const pc = peerConnections.get(data.participantId);
-  if (pc) {
-    pc.close();
-    peerConnections.delete(data.participantId);
-  }
+  if (pc) { pc.close(); peerConnections.delete(data.participantId); }
   const dc = dataChannels.get(data.participantId);
-  if (dc) {
-    dc.close();
-    dataChannels.delete(data.participantId);
-  }
+  if (dc) { dc.close(); dataChannels.delete(data.participantId); }
   blockedParticipants.delete(data.participantId);
   const audioEl = remoteAudioElements.get(data.participantId);
-  if (audioEl) {
-    audioEl.srcObject = null;
-    remoteAudioElements.delete(data.participantId);
-  }
-
+  if (audioEl) { audioEl.srcObject = null; remoteAudioElements.delete(data.participantId); }
   participants.delete(data.participantId);
-  updateParticipantCount(participantsListEl.querySelectorAll('.participant-card').length);
+  updateParticipantCount(participantsListEl.children.length);
   appendSystemMessage('参加者が退出しました');
   updateChatSendButtonState();
 });
 
 socket.on('participant-muted', (data) => {
   const p = participants.get(data.participantId);
-  if (p) {
-    p.isMuted = data.isMuted;
-    updateParticipantCard(data.participantId);
-  }
+  if (p) { p.isMuted = data.isMuted; updateParticipantCard(data.participantId); }
 });
 
-// エラー
-socket.on('error', (data) => {
-  alert(data.message || 'エラーが発生しました');
+socket.on('chat-message', (data) => {
+  appendChatMessage(data.nickname, data.message, data.timestamp, false);
 });
 
-// 通報完了
-socket.on('report-sent', (data) => {
-  if (data.success) {
-    // 通報はサーバーに記録済み。ユーザーには通知済み (ボタンハンドラ側で alert)
-  }
-});
+socket.on('error', (data) => alert(data.message || 'エラーが発生しました'));
 
-// ブロック完了
-socket.on('block-sent', (data) => {
-  if (data.success) {
-    // ブロックはサーバーに記録済み。ローカル UI はハンドラ側で更新済み
-  }
-});
-
-// WebRTC シグナリング: Offer を受信
 socket.on('offer', async (data) => {
-  const { senderSocketId, offer } = data;
-  const pid = findParticipantIdBySocketId(senderSocketId);
-  if (!pid) {
-    console.warn('[webrtc] offer from unknown socket:', senderSocketId);
-    return;
-  }
-
+  const pid = findParticipantIdBySocketId(data.senderSocketId);
+  if (!pid) return;
   const pc = createPeerConnection(pid, false);
   try {
-    await pc.setRemoteDescription(offer);
+    await pc.setRemoteDescription(data.offer);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-
     const target = participants.get(pid);
-    if (target && target.socketId) {
-      socket.emit('answer', {
-        targetSocketId: target.socketId,
-        answer: pc.localDescription,
-      });
-    }
-  } catch (err) {
-    console.error('[webrtc] handleOffer error:', err);
-  }
+    if (target && target.socketId) socket.emit('answer', { targetSocketId: target.socketId, answer: pc.localDescription });
+  } catch (err) { console.error('[webrtc] handleOffer error:', err); }
 });
 
-// WebRTC シグナリング: Answer を受信
 socket.on('answer', async (data) => {
-  const { senderSocketId, answer } = data;
-  const pid = findParticipantIdBySocketId(senderSocketId);
+  const pid = findParticipantIdBySocketId(data.senderSocketId);
   if (!pid) return;
-
   const pc = peerConnections.get(pid);
   if (pc) {
-    try {
-      await pc.setRemoteDescription(answer);
-    } catch (err) {
-      console.error('[webrtc] handleAnswer error:', err);
-    }
+    try { await pc.setRemoteDescription(data.answer); } catch (err) { console.error('[webrtc] handleAnswer error:', err); }
   }
 });
 
-// WebRTC シグナリング: ICE Candidate を受信
 socket.on('ice-candidate', async (data) => {
-  const { senderSocketId, candidate } = data;
-  const pid = findParticipantIdBySocketId(senderSocketId);
+  const pid = findParticipantIdBySocketId(data.senderSocketId);
   if (!pid) return;
-
   const pc = peerConnections.get(pid);
   if (pc) {
-    try {
-      await pc.addIceCandidate(candidate);
-    } catch (err) {
-      console.error('[webrtc] addIceCandidate error:', err);
-    }
+    try { await pc.addIceCandidate(data.candidate); } catch (err) { console.error('[webrtc] addIceCandidate error:', err); }
   }
 });
 
-// ルーム移動指示 (Rolling 統合時など)
-socket.on('room-move', (data) => {
-  console.log('[room-move]', data);
+socket.on('room-move', () => {
   alert('ルームが統合されました。ページを再読み込みします。');
   window.location.reload();
 });
 
-// --- ミュートボタン ---
+// --- イベント ---
 muteBtn.addEventListener('click', () => {
   isMuted = !isMuted;
   updateMuteUI();
   socket.emit('mute-toggle', { isMuted });
 });
 
-// --- 退出ボタン ---
 leaveBtn.addEventListener('click', () => {
   if (confirm('ルームを退出しますか？')) {
-    // WebRTC 接続をクローズ
-    for (const [pid, pc] of peerConnections.entries()) {
-      pc.close();
-    }
+    for (const pc of peerConnections.values()) pc.close();
     peerConnections.clear();
-
-    for (const [pid, dc] of dataChannels.entries()) {
-      dc.close();
-    }
+    for (const dc of dataChannels.values()) dc.close();
     dataChannels.clear();
-
-    if (localStream) {
-      localStream.getTracks().forEach((t) => t.stop());
-      localStream = null;
-    }
-
+    if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
     socket.emit('leave');
     socket.disconnect();
     localStorage.removeItem('itosan_room_id');
@@ -685,13 +435,19 @@ leaveBtn.addEventListener('click', () => {
   }
 });
 
-// --- チャット送信ボタン ---
-chatSend.addEventListener('click', sendChatMessage);
-chatInput.addEventListener('keypress', (e) => {
-  if (e.key === 'Enter') sendChatMessage();
+chatSend.addEventListener('click', () => {
+  const text = chatInput.value.trim();
+  if (!text) return;
+  const msg = JSON.stringify({ type: 'chat', text, timestamp: Date.now() });
+  for (const dc of dataChannels.values()) {
+    if (dc.readyState === 'open') dc.send(msg);
+  }
+  appendChatMessage('自分', text, Date.now(), true);
+  chatInput.value = '';
+  updateChatSendButtonState();
 });
 
-// --- 自己音量 (将来の WebRTC 音量制御用プレースホルダー) ---
-selfVolume.addEventListener('input', (e) => {
-  myVolume = parseInt(e.target.value, 10);
-});
+chatInput.addEventListener('input', updateChatSendButtonState);
+chatInput.addEventListener('keypress', (e) => { if (e.key === 'Enter') chatSend.click(); });
+
+selfVolume.addEventListener('input', (e) => { myVolume = parseInt(e.target.value, 10); });

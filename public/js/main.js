@@ -9,18 +9,22 @@ const categoryInput = document.getElementById('category');
 
 categoryBtns.forEach((btn) => {
   btn.addEventListener('click', () => {
-    // 全てのボタンをリセット
     categoryBtns.forEach((b) => {
-      b.classList.remove('bg-indigo-50', 'border-indigo-200', 'text-indigo-700');
-      b.classList.add('bg-white', 'border-slate-200', 'text-slate-700');
+      b.classList.remove('btn-primary', 'text-white');
+      b.classList.add('btn-secondary', 'text-slate-700');
     });
-    // 選択されたボタンをハイライト
-    btn.classList.remove('bg-white', 'border-slate-200', 'text-slate-700');
-    btn.classList.add('bg-indigo-50', 'border-indigo-200', 'text-indigo-700');
+    btn.classList.remove('btn-secondary', 'text-slate-700');
+    btn.classList.add('btn-primary', 'text-white');
     selectedCategory = btn.dataset.category;
     categoryInput.value = selectedCategory;
   });
 });
+
+// 最初のカテゴリを選択状態にする
+if (categoryBtns.length > 0) {
+  categoryBtns[0].classList.remove('btn-secondary', 'text-slate-700');
+  categoryBtns[0].classList.add('btn-primary', 'text-white');
+}
 
 // ゲストID発行（接続時）
 socket.on('connect', () => {
@@ -31,7 +35,6 @@ socket.on('guest-created', (data) => {
   localStorage.setItem('itosan_guest_id', data.guestId);
 });
 
-// 既にゲストIDがあれば使い回し（ページリロード時）
 if (!localStorage.getItem('itosan_guest_id')) {
   localStorage.setItem('itosan_guest_id', crypto.randomUUID());
 }

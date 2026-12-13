@@ -4,129 +4,70 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ITOSAN - ルーム</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
-  <style>
-    body { font-family: 'Noto Sans JP', sans-serif; }
-    .range-slider::-webkit-slider-thumb {
-      -webkit-appearance: none;
-      appearance: none;
-      width: 16px;
-      height: 16px;
-      background: indigo;
-      border-radius: 50%;
-      cursor: pointer;
-    }
-    .range-slider::-webkit-slider-runnable-track {
-      width: 100%;
-      height: 4px;
-      background: #e2e8f0;
-      border-radius: 2px;
-    }
-  </style>
+  <link rel="stylesheet" href="/css/design.css" />
 </head>
-<body class="bg-slate-50 h-screen flex flex-col">
-
-  <!-- ヘッダー -->
-  <header class="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between">
-    <div class="flex items-center gap-3">
-      <div class="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-bold text-sm">
-        IT
+<body class="page">
+  <header class="bg-white border-b border-slate-200 px-4 py-3">
+    <div class="flex items-center justify-between">
+      <div class="flex items-center gap-2">
+        <span class="font-semibold text-indigo-600 text-sm tracking-tight">ITOSAN</span>
       </div>
-      <div>
-        <h1 class="text-lg font-bold text-slate-900">ITOSAN</h1>
-        <p id="room-info" class="text-xs text-slate-500">ルーム読み込み中...</p>
-      </div>
-    </div>
-
-    <div class="flex items-center gap-3">
-      <span id="status-badge" class="px-2.5 py-1 bg-green-100 text-green-700 text-xs rounded-full font-medium">接続中</span>
-      <button id="leave-btn" class="px-4 py-2 bg-red-50 text-red-600 rounded-lg text-sm font-medium hover:bg-red-100 transition-colors">
-        退出
-      </button>
+      <div id="room-info" class="text-xs text-slate-500">ルーム読み込み中...</div>
     </div>
   </header>
 
-  <!-- メインコンテンツ -->
-  <main class="flex-1 flex flex-col lg:flex-row overflow-hidden">
-
-    <!-- 左側：参加者一覧 -->
-    <section class="lg:w-1/3 bg-white border-r border-slate-200 flex flex-col">
-      <div class="p-5 border-b border-slate-100">
-        <h2 class="text-sm font-semibold text-slate-700 flex items-center gap-2">
-          <span class="w-2 h-2 rounded-full bg-indigo-500"></span>
-          参加者 <span id="participant-count" class="text-slate-500 font-normal">(0)</span>
-        </h2>
-        <p class="text-xs text-slate-400 mt-1">最大4人 / 無言参加OK</p>
+  <div class="flex-1 overflow-hidden">
+    <!-- 参加者一覧（左） -->
+    <aside class="border-r border-slate-200 bg-slate-50 h-full flex flex-col">
+      <div class="border-b border-slate-200 px-4 py-3">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs font-semibold text-slate-600 uppercase tracking-wider">参加者</span>
+          <span id="participant-count" class="text-xs font-medium text-indigo-600">0人</span>
+        </div>
+        <p class="text-xs text-slate-500">最大4人 / 無言参加OK</p>
       </div>
-
-      <div id="participants-list" class="flex-1 overflow-y-auto p-4 space-y-3">
+      <div id="participants-list" class="flex-1 overflow-y-auto p-3">
         <!-- 参加者カードは JS で動的生成 -->
-        <div class="text-center text-slate-400 text-sm py-10">
-          参加者がいません
-        </div>
+        <div class="text-center text-xs text-slate-400 py-10">参加者がいません</div>
       </div>
-    </section>
+    </aside>
 
-    <!-- 右側：メイン（音声・チャット） -->
-    <section class="flex-1 flex flex-col bg-white relative">
-
+    <!-- メインエリア（音声＋チャット） -->
+    <main class="flex-1 h-full flex flex-col bg-white relative">
       <!-- 音声コントロール -->
-      <div class="p-6 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div class="flex items-center gap-4">
-          <button id="mute-btn" class="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 text-white rounded-lg font-medium text-sm hover:bg-indigo-700 transition-colors">
-            <span>🎤</span>
-            <span>ミュート</span>
+      <div class="border-b border-slate-200 px-4 py-3 flex items-center justify-between">
+        <div class="flex items-center gap-3">
+          <button id="mute-btn" class="btn btn-secondary flex items-center gap-2">
+            <span class="text-sm">🎤</span>
+            <span id="mic-label" class="text-sm">マイクON</span>
           </button>
-
-          <div class="flex items-center gap-2">
-            <span class="text-xs text-slate-500">自分の音量</span>
-            <input
-              type="range"
-              id="self-volume"
-              min="0"
-              max="100"
-              value="100"
-              class="w-24 range-slider accent-indigo-600"
-            />
+          <div class="flex items-center gap-2 ml-2">
+            <span class="text-xs text-slate-500">音量</span>
+            <input type="range" id="self-volume" min="0" max="100" value="100" class="range-slider w-20" />
           </div>
         </div>
-
-        <div class="flex items-center gap-6">
-          <span class="text-xs text-slate-500">接続状態</span>
-          <div class="flex items-center gap-1">
-            <div class="w-2 h-2 rounded-full bg-green-500 animate-pulse" id="mic-indicator"></div>
-            <span class="text-xs font-medium text-slate-600" id="mic-status">マイクON</span>
-          </div>
+        <div class="flex items-center gap-2">
+          <span class="w-2 h-2 rounded-full bg-green-500" id="mic-indicator"></span>
+          <span class="text-xs text-slate-600" id="mic-status">接続中</span>
         </div>
       </div>
 
       <!-- チャット -->
-      <div class="flex-1 flex flex-col p-6 relative">
-        <div class="flex-1 overflow-y-auto pr-4 mb-4 space-y-3" id="chat-messages">
+      <div class="flex-1 flex flex-col p-3 relative">
+        <div class="flex-1 overflow-y-auto pr-2 mb-3 space-y-2" id="chat-messages">
           <!-- チャットメッセージは JS で動的生成 -->
         </div>
-
-        <div class="border-t border-slate-200 pt-4 flex gap-2">
-          <input
-            type="text"
-            id="chat-input"
-            placeholder="メッセージを入力..."
-            class="flex-1 px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none text-sm"
-          />
-          <button
-            id="chat-send"
-            class="px-4 py-2.5 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 disabled:opacity-50 transition-colors"
-            disabled
-          >
-            送信
-          </button>
+        <div class="border-t border-slate-200 pt-3 flex gap-2">
+          <input type="text" id="chat-input" placeholder="メッセージを入力..." class="input" disabled />
+          <button id="chat-send" class="btn btn-secondary px-3" disabled>送信</button>
         </div>
       </div>
-    </section>
-  </main>
+    </main>
+  </div>
+
+  <footer class="bg-slate-50 border-t border-slate-200 px-4 py-2 flex items-center justify-between">
+    <button id="leave-btn" class="btn btn-danger btn-sm">退出</button>
+  </footer>
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="/js/room.js"></script>
