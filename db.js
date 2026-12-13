@@ -6,6 +6,10 @@ const DB_PATH = path.resolve(process.cwd(), 'itosan.db');
 
 const db = new DatabaseSync(DB_PATH);
 
+// SQLite 安定化: WALモード（並行読み書き）、busyタイムアウト
+db.exec('PRAGMA journal_mode = WAL');
+db.exec('PRAGMA busy_timeout = 5000');
+
 // テーブル初期化
 db.exec(`
   CREATE TABLE IF NOT EXISTS guests (

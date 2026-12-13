@@ -27,7 +27,14 @@ import {
 } from './db.js';
 
 const app = express();
-app.use(cors());
+app.use(cors({ origin: CORS_ORIGIN }));
+app.use((req, res, next) => {
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
+  if (!rateLimit(ip)) {
+    return res.status(429).json({ error: 'Too many requests' });
+  }
+  next();
+});
 app.use(express.static(path.resolve(process.cwd(), 'public')));
 
 const httpServer = createServer(app);
@@ -39,6 +46,27 @@ const io = new Server(httpServer, {
 });
 
 const PORT = process.env.PORT || 3000;
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+
+// 簡易IPベースレート制限（1IP/1秒あたり最大20リクエスト）
+const rateLimitMap = new Map();
+function rateLimit(ip) {
+  const now = Date.now();
+  const records = rateLimitMap.get(ip) || [];
+  const recent = records.filter((t) => now - t < 1000);
+  if (recent.length >= 20) return false;
+  recent.push(now);
+  rateLimitMap.set(ip, recent);
+  return true;
+}
+
+// グローバル例外ハンドラ
+process.on('uncaughtException', (err) => {
+  console.error('[FATAL] uncaughtException:', err);
+});
+process.on('unhandledRejection', (err) => {
+  console.error('[FATAL] unhandledRejection:', err);
+});
 
 /**
  * ルーム参加者一覧を整形して返す
