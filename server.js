@@ -4,6 +4,10 @@ import { Server } from 'socket.io';
 import cors from 'cors';
 import path from 'node:path';
 import fs from 'node:fs';
+import { createRequire } from 'module';
+
+const require = createRequire(import.meta.url);
+const { WebSocketServer } = require('ws');
 
 import { db } from './db.js';
 import {
@@ -201,8 +205,18 @@ const io = new Server(httpServer, {
 
 // 簡易IPベースレート制限（1IP/1秒あたり最大20リクエスト）
 const rateLimitMap = new Map();
+let lastCleanup = Date.now();
 function rateLimit(ip) {
   const now = Date.now();
+  // 10秒ごとに古いエントリをクリーンアップ（メモリリーク防止）
+  if (now - lastCleanup > 10000) {
+    for (const [key, records] of rateLimitMap.entries()) {
+      const recent = records.filter((t) => now - t < 1000);
+      if (recent.length === 0) rateLimitMap.delete(key);
+      else rateLimitMap.set(key, recent);
+    }
+    lastCleanup = now;
+  }
   const records = rateLimitMap.get(ip) || [];
   const recent = records.filter((t) => now - t < 1000);
   if (recent.length >= 20) return false;
@@ -496,8 +510,6 @@ io.on('connection', (socket) => {
 seedDefaultSettings();
 
 // --- WebSocket 音声中継サーバー（WebRTC P2P が失敗したクライアント用フォールバック） ---
-import { WebSocketServer } from 'ws';
-
 const wss = new WebSocketServer({ server: httpServer, path: '/ws/voice' });
 
 // ルーム単位のクライアント管理: roomId -> Set<ws>

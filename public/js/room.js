@@ -38,7 +38,6 @@ const remoteAudioElements = new Map();
 // WebSocket 音声フォールバック（P2P WebRTC が失敗した場合）
 let wsVoice = null;
 let wsVoiceRoomId = null;
-let wsVoiceParticipants = new Map(); // participantId -> true
 let audioContext = null;
 let scriptProcessor = null;
 let mediaStreamSource = null;
@@ -245,7 +244,6 @@ function onPeerConnectionFailed(pid) {
   console.log(`[webrtc] P2P failed for ${pid}, switching to WebSocket voice fallback`);
   if (!wsVoiceRoomId) return;
   initWsVoice(wsVoiceRoomId);
-  wsVoiceParticipants.set(pid, true);
   updateConnectionStatus(pid, 'relayed');
 }
 
@@ -487,7 +485,6 @@ socket.on('participant-left', (data) => {
   if (pc) { pc.close(); peerConnections.delete(data.participantId); }
   const dc = dataChannels.get(data.participantId);
   if (dc) { dc.close(); dataChannels.delete(data.participantId); }
-  wsVoiceParticipants.delete(data.participantId);
   blockedParticipants.delete(data.participantId);
   const audioEl = remoteAudioElements.get(data.participantId);
   if (audioEl) { audioEl.srcObject = null; remoteAudioElements.delete(data.participantId); }
@@ -559,7 +556,6 @@ leaveBtn.addEventListener('click', () => {
     dataChannels.clear();
     stopWsVoiceCapture();
     if (wsVoice) { wsVoice.close(); wsVoice = null; }
-    wsVoiceParticipants.clear();
     if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
     socket.emit('leave');
     socket.disconnect();
