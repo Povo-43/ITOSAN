@@ -176,33 +176,33 @@ export function getOnePersonRooms(category, mode) {
       SELECT r.*, COUNT(p.id) AS participant_count
       FROM rooms r
       LEFT JOIN participants p ON p.room_id = r.id
-      WHERE r.category = ? AND r.mode = 'fixed'
+      WHERE r.mode = 'fixed' ${category ? 'AND r.category = ?' : ''}
       GROUP BY r.id
       HAVING participant_count = 1
       ORDER BY r.created_at ASC
-    `).all(category);
+    `).all(category ? [category] : []);
   }
   if (mode === 'rolling') {
     return db.prepare(`
       SELECT r.*, COUNT(p.id) AS participant_count
       FROM rooms r
       LEFT JOIN participants p ON p.room_id = r.id
-      WHERE r.category = ? AND r.mode = 'rolling'
+      WHERE r.mode = 'rolling' ${category ? 'AND r.category = ?' : ''}
       GROUP BY r.id
       HAVING participant_count = 1
       ORDER BY r.created_at ASC
-    `).all(category);
+    `).all(category ? [category] : []);
   }
   // モード指定なし：全モードの1人ルーム
   return db.prepare(`
     SELECT r.*, COUNT(p.id) AS participant_count
     FROM rooms r
     LEFT JOIN participants p ON p.room_id = r.id
-    WHERE r.category = ?
+    WHERE 1=1 ${category ? 'AND r.category = ?' : ''}
     GROUP BY r.id
     HAVING participant_count = 1
     ORDER BY r.created_at ASC
-  `).all(category);
+  `).all(category ? [category] : []);
 }
 
 /**
@@ -215,11 +215,11 @@ export function getTwoThreePersonRooms(category, mode) {
       SELECT r.*, COUNT(p.id) AS participant_count
       FROM rooms r
       LEFT JOIN participants p ON p.room_id = r.id
-      WHERE r.category = ? AND r.mode = 'rolling'
+      WHERE r.mode = 'rolling' ${category ? 'AND r.category = ?' : ''}
       GROUP BY r.id
       HAVING participant_count >= 2 AND participant_count <= 3
       ORDER BY r.created_at ASC
-    `).all(category);
+    `).all(category ? [category] : []);
   }
   // Fixed モードでは 2〜3人ルームへの新規参加は行わない
   return [];

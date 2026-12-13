@@ -172,7 +172,7 @@ function updateMuteUI() {
   micIndicator.className = `w-2 h-2 rounded-full ${isMuted ? 'bg-slate-400' : 'bg-green-500'}`;
   micStatusEl.textContent = isMuted ? 'ミュート中' : '接続中';
   micLabelEl.textContent = isMuted ? 'ミュート' : 'マイクON';
-  muteBtn.className = `btn btn-sm ${isMuted ? 'btn-secondary' : 'btn-secondary'}`;
+  muteBtn.className = `btn btn-sm ${isMuted ? 'btn-danger' : 'btn-secondary'}`;
   if (localStream) {
     localStream.getAudioTracks()[0].enabled = !isMuted;
   }
@@ -341,13 +341,22 @@ socket.on('participants-list', (data) => {
   participantsListEl.innerHTML = '';
   data.participants.forEach((p) => addParticipantCard(p));
   updateParticipantCount(data.participants.length);
+  // 既存参加者とのPCは、IDの小さい方だけが作成する（重複防止）
+  data.participants.forEach((p) => {
+    if (p.id !== participantId && participantId < p.id && !peerConnections.has(p.id)) {
+      createPeerConnection(p.id, true);
+    }
+  });
 });
 
 socket.on('participant-joined', (data) => {
   addParticipantCard(data.participant);
-  updateParticipantCount(participantsListEl.querySelectorAll('#participant-').length > 0 ? participantsListEl.children.length : data.participants.length);
+  updateParticipantCount(participantsListEl.children.length);
   appendSystemMessage(`${data.participant.nickname || data.participant.guestId} が参加しました`);
-  createPeerConnection(data.participant.id, true);
+  // IDの小さい方だけがイニシアターとなりPCを作成（重複防止）
+  if (data.participant.id !== participantId && participantId < data.participant.id && !peerConnections.has(data.participant.id)) {
+    createPeerConnection(data.participant.id, true);
+  }
 });
 
 socket.on('participant-left', (data) => {

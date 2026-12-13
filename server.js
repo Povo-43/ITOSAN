@@ -292,7 +292,6 @@ io.on('connection', (socket) => {
 
   // 切断時の処理
   socket.on('disconnect', () => {
-    clearSocketId(socket.id);
     const participant = getParticipantBySocket(socket.id);
     if (!participant) return;
 

@@ -5,7 +5,7 @@
   "description": "登録不要で最大4人の音声通話ができるブラウザサービス ITOSAN",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
+    "start": "node --experimental-sqlite server.js",
     "dev": "node --experimental-sqlite server.js"
   },
   "dependencies": {
