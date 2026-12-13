@@ -1,6 +1,6 @@
 const socket = io();
 
-// localStorage から状態を復元
+// --- localStorage から状態を復元 ---
 const roomId = localStorage.getItem('itosan_room_id');
 const participantId = localStorage.getItem('itosan_participant_id');
 const guestId = localStorage.getItem('itosan_guest_id');
@@ -11,7 +11,7 @@ if (!roomId || !participantId || !guestId) {
   window.location.href = '/';
 }
 
-// UI 要素
+// --- UI 要素 ---
 const roomInfoEl = document.getElementById('room-info');
 const participantCountEl = document.getElementById('participant-count');
 const participantsListEl = document.getElementById('participants-list');
@@ -24,76 +24,164 @@ const chatSend = document.getElementById('chat-send');
 const chatMessages = document.getElementById('chat-messages');
 const selfVolume = document.getElementById('self-volume');
 
-// 状態
+// --- 状態 ---
 let isMuted = false;
 let myVolume = 100;
+let localStream = null;
 const participants = new Map(); // participantId -> { nickname, isMuted, socketId, volume }
+const peerConnections = new Map(); // participantId -> RTCPeerConnection
+const remoteAudioElements = new Map(); // participantId -> HTMLAudioElement
 
-// 接続
-socket.on('connect', () => {
-  console.log('[room] connected:', socket.id);
-  socket.emit('join', {
-    guestId,
-    nickname: myNickname,
-    gender: '',
-    age: '',
-    category: '',
-    mode: '',
-  });
-});
+// --- WebRTC 設定 (STUN 公開サーバー; TURN は coturn 必要に応じて) ---
+const iceConfig = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+};
 
-// 参加成功
-socket.on('joined', (data) => {
-  roomInfoEl.textContent = `ルームID: ${data.roomId} / カテゴリ: ${data.category} / モード: ${data.mode}`;
-  console.log('[room] joined:', data);
-});
-
-// 参加者一覧（初回）
-socket.on('participants-list', (data) => {
-  participants.clear();
-  participantsListEl.innerHTML = '';
-  data.participants.forEach((p) => addParticipantCard(p));
-  updateParticipantCount(data.participants.length);
-});
-
-// 新参加者
-socket.on('participant-joined', (data) => {
-  addParticipantCard(data.participant);
-  updateParticipantCount((participantsListEl.querySelectorAll('.participant-card').length) + 1);
-  appendSystemMessage(`${data.participant.nickname || data.participant.guestId} が参加しました`);
-});
-
-// 参加者退出
-socket.on('participant-left', (data) => {
-  const card = document.getElementById(`participant-${data.participantId}`);
-  if (card) card.remove();
-  participants.delete(data.participantId);
-  updateParticipantCount(participantsListEl.querySelectorAll('.participant-card').length);
-  appendSystemMessage(`参加者が退出しました`);
-});
-
-// ミュート状態変更通知
-socket.on('participant-muted', (data) => {
-  const p = participants.get(data.participantId);
-  if (p) {
-    p.isMuted = data.isMuted;
-    updateParticipantCard(data.participantId);
+// socketId から participantId を逆引き
+function findParticipantIdBySocketId(socketId) {
+  for (const [pid, p] of participants.entries()) {
+    if (p.socketId === socketId) return pid;
   }
-});
+  return null;
+}
 
-// テキストチャット受信
-socket.on('chat-message', (data) => {
-  appendChatMessage(data.nickname, data.message, data.timestamp, false);
-});
+// --- WebRTC 初期化 (マイクアクセス) ---
+async function initWebRTC() {
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    const audioTrack = localStream.getAudioTracks()[0];
+    audioTrack.enabled = !isMuted;
+    updateMuteUI();
+    console.log('[webrtc] local stream ready');
+  } catch (err) {
+    console.error('[webrtc] mic access error:', err);
+    alert('マイクの利用許可が得られませんでした。マイクなしで参加します。');
+  }
+}
 
-// エラー
-socket.on('error', (data) => {
-  alert(data.message || 'エラーが発生しました');
-});
+// --- PeerConnection 作成 ---
+function createPeerConnection(pid, isInitiator) {
+  if (peerConnections.has(pid)) {
+    return peerConnections.get(pid);
+  }
 
-// ミュートボタン
-muteBtn.addEventListener('click', () => {
-  isMuted = !isMuted;
+  const pc = new RTCPeerConnection(iceConfig);
+
+  // ローカルトラックを追加 (音声のみ)
+  if (localStream) {
+    localStream.getTracks().forEach((track) => {
+      pc.addTrack(track, localStream);
+    });
+  }
+
+  // リモートストリーム受信 -> 音声再生
+  pc.ontrack = (event) => {
+    const [remoteStream] = event.streams;
+    if (remoteStream) {
+      playRemoteAudio(pid, remoteStream);
+    }
+  };
+
+  // ICE 候補 -> シグナリング経由で相手に送信
+  pc.onicecandidate = (event) => {
+    if (event.candidate) {
+      const p = participants.get(pid);
+      if (p && p.socketId) {
+        socket.emit('ice-candidate', {
+          targetSocketId: p.socketId,
+          candidate: event.candidate,
+        });
+      }
+    }
+  };
+
+  // 接続状態変更
+  pc.oniceconnectionstatechange = () => {
+    updateConnectionStatus(pid, pc.iceConnectionState);
+  };
+
+  peerConnections.set(pid, pc);
+
+  // 発信側なら Offer を作成
+  if (isInitiator) {
+    pc
+      .createOffer()
+      .then((offer) => pc.setLocalDescription(offer))
+      .then(() => {
+        // ICE 候補が少し集まるまで待ってから Offer を送信
+        setTimeout(() => {
+          const p = participants.get(pid);
+          if (p && p.socketId && pc.signalingState === 'stable') {
+            socket.emit('offer', {
+              targetSocketId: p.socketId,
+              offer: pc.localDescription,
+            });
+          }
+        }, 800);
+      })
+      .catch((err) => console.error('[webrtc] createOffer error:', err));
+  }
+
+  return pc;
+}
+
+// --- リモート音声再生 ---
+function playRemoteAudio(pid, stream) {
+  let audioEl = remoteAudioElements.get(pid);
+  if (!audioEl) {
+    audioEl = new Audio();
+    audioEl.autoplay = true;
+    audioEl.setAttribute('playsinline', '');
+    audioEl.muted = false;
+    remoteAudioElements.set(pid, audioEl);
+  }
+  audioEl.srcObject = stream;
+  updateRemoteVolume(pid);
+}
+
+function updateRemoteVolume(pid) {
+  const p = participants.get(pid);
+  const audioEl = remoteAudioElements.get(pid);
+  if (p && audioEl) {
+    audioEl.volume = p.volume / 100;
+  }
+}
+
+// --- 接続状態表示更新 ---
+function updateConnectionStatus(pid, state) {
+  const card = document.getElementById(`participant-${pid}`);
+  if (!card) return;
+  const statusDot = card.querySelector('.w-2.h-2');
+  const statusText = card.querySelector('.text-xs.text-slate-500');
+  let colorClass = 'bg-slate-400';
+  let text = '不明';
+  switch (state) {
+    case 'connected':
+      colorClass = 'bg-green-500';
+      text = '接続中';
+      break;
+    case 'connecting':
+      colorClass = 'bg-yellow-500 animate-pulse';
+      text = '接続中...';
+      break;
+    case 'closed':
+    case 'failed':
+      colorClass = 'bg-red-500';
+      text = '切断';
+      break;
+    default:
+      colorClass = 'bg-slate-400';
+      text = state;
+  }
+  if (statusDot) statusDot.className = `w-2 h-2 rounded-full ${colorClass}`;
+  if (statusText) statusText.textContent = text;
+}
+
+// --- ミュート UI 更新 ---
+function updateMuteUI() {
   micIndicator.classList.toggle('bg-green-500', !isMuted);
   micIndicator.classList.toggle('bg-slate-400', isMuted);
   micIndicator.classList.toggle('animate-pulse', !isMuted);
@@ -101,47 +189,14 @@ muteBtn.addEventListener('click', () => {
   muteBtn.classList.toggle('bg-indigo-600', !isMuted);
   muteBtn.classList.toggle('bg-slate-400', isMuted);
 
-  socket.emit('mute-toggle', { isMuted });
-});
-
-// 退出ボタン
-leaveBtn.addEventListener('click', () => {
-  if (confirm('ルームを退出しますか？')) {
-    socket.emit('leave');
-    socket.disconnect();
-    localStorage.removeItem('itosan_room_id');
-    localStorage.removeItem('itosan_participant_id');
-    window.location.href = '/';
+  // ローカルトラックの有効/無効
+  if (localStream) {
+    const track = localStream.getAudioTracks()[0];
+    if (track) track.enabled = !isMuted;
   }
-});
-
-// チャット送信
-chatSend.addEventListener('click', sendChatMessage);
-chatInput.addEventListener('keypress', (e) => {
-  if (e.key === 'Enter') sendChatMessage();
-});
-
-function sendChatMessage() {
-  const text = chatInput.value.trim();
-  if (!text) return;
-  socket.emit('chat-message', { message: text });
-  appendChatMessage('自分', text, Date.now(), true);
-  chatInput.value = '';
-  chatSend.disabled = true;
 }
 
-chatInput.addEventListener('input', () => {
-  chatSend.disabled = chatInput.value.trim().length === 0;
-});
-
-// 個別音量スライダー（ブラウザ内でのみ処理、サーバーに送信しない）
-selfVolume.addEventListener('input', (e) => {
-  myVolume = parseInt(e.target.value, 10);
-  // WebRTC の音量制御は Phase 4 で実装
-});
-
-// ---------- UI ヘルパー ----------
-
+// --- UI ヘルパー ---
 function addParticipantCard(p) {
   participants.set(p.id, {
     nickname: p.nickname || `ゲスト${p.guestId.slice(0, 4)}`,
@@ -171,7 +226,9 @@ function renderParticipantCard(id) {
   card.innerHTML = `
     <div class="flex-1 min-w-0">
       <div class="flex items-center gap-2">
-        <span class="font-medium text-slate-900 text-sm truncate">${escapeHtml(p.nickname)}</span>
+        <span class="font-medium text-slate-900 text-sm truncate">${escapeHtml(
+          p.nickname
+        )}</span>
         ${isMe ? '<span class="text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded">自分</span>' : ''}
         ${p.isMuted ? '<span class="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded">ミュート</span>' : ''}
       </div>
@@ -181,30 +238,32 @@ function renderParticipantCard(id) {
       </div>
     </div>
 
+    ${isMe ? '' : `
     <div class="flex items-center gap-2">
       <label class="text-xs text-slate-500">音量</label>
       <input
         type="range"
         min="0"
         max="100"
-        value="${isMe ? myVolume : p.volume}"
+        value="100"
         class="w-20 range-slider accent-indigo-600 participant-volume"
         data-participant-id="${id}"
-        ${isMe ? '' : 'disabled'}
       />
     </div>
+    `}
   `;
 
   participantsListEl.appendChild(card);
 
-  // 他者の音量スライダーは Phase 4 で有効化
   if (!isMe) {
     const volInput = card.querySelector('.participant-volume');
     volInput.addEventListener('input', (e) => {
       const vol = parseInt(e.target.value, 10);
       const p2 = participants.get(id);
-      if (p2) p2.volume = vol;
-      // WebRTC 音量制御は Phase 4 で実装
+      if (p2) {
+        p2.volume = vol;
+        updateRemoteVolume(id);
+      }
     });
   }
 }
@@ -221,8 +280,10 @@ function updateParticipantCard(id) {
   const statusText = card.querySelector('.text-xs.text-slate-500');
 
   if (nicknameEl) nicknameEl.textContent = escapeHtml(p.nickname);
-  if (muteBadge) muteBadge.textContent = p.isMuted ? 'ミュート' : '';
-  if (muteBadge) muteBadge.style.display = p.isMuted ? 'inline' : 'none';
+  if (muteBadge) {
+    muteBadge.textContent = p.isMuted ? 'ミュート' : '';
+    muteBadge.style.display = p.isMuted ? 'inline' : 'none';
+  }
   if (statusDot) {
     statusDot.className = `w-2 h-2 rounded-full ${p.isMuted ? 'bg-slate-400' : 'bg-green-500'}`;
   }
@@ -241,10 +302,20 @@ function updateParticipantCount(count) {
   }
 }
 
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str;
+  return div.innerHTML;
+}
+
+// --- チャット ---
 function appendChatMessage(name, text, timestamp, isMe) {
   const div = document.createElement('div');
   div.className = `flex ${isMe ? 'justify-end' : 'justify-start'} mb-1`;
-  const time = new Date(timestamp).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+  const time = new Date(timestamp).toLocaleTimeString('ja-JP', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
   div.innerHTML = `
     <div class="max-w-[80%] ${isMe ? 'bg-indigo-100 text-indigo-900' : 'bg-slate-100 text-slate-900'} p-2.5 rounded-lg rounded-${isMe ? 'tl-tr-bl' : 'tr-tl-br'} text-sm">
       <div class="flex items-center gap-1 mb-1">
@@ -266,8 +337,201 @@ function appendSystemMessage(text) {
   chatMessages.scrollTop = chatMessages.scrollHeight;
 }
 
-function escapeHtml(str) {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
+// --- Socket.io イベントハンドラ ---
+
+socket.on('connect', () => {
+  console.log('[room] connected:', socket.id);
+  socket.emit('join', {
+    guestId,
+    nickname: myNickname,
+    gender: '',
+    age: '',
+    category: '',
+    mode: '',
+  });
+  initWebRTC();
+});
+
+socket.on('joined', (data) => {
+  roomInfoEl.textContent = `ルームID: ${data.roomId} / カテゴリ: ${data.category} / モード: ${data.mode}`;
+  console.log('[room] joined:', data);
+});
+
+socket.on('participants-list', (data) => {
+  participants.clear();
+  participantsListEl.innerHTML = '';
+  data.participants.forEach((p) => addParticipantCard(p));
+  updateParticipantCount(data.participants.length);
+});
+
+socket.on('participant-joined', (data) => {
+  const p = data.participant;
+  addParticipantCard(p);
+  updateParticipantCount(
+    participantsListEl.querySelectorAll('.participant-card').length
+  );
+  appendSystemMessage(`${p.nickname || p.guestId} が参加しました`);
+
+  // WebRTC: 新参加者との接続を張る (自分から Offer を送る)
+  const pc = createPeerConnection(p.id, true);
+  // イニシアターは Offer を作成し、createPeerConnection 内で送信する
+});
+
+socket.on('participant-left', (data) => {
+  const card = document.getElementById(`participant-${data.participantId}`);
+  if (card) card.remove();
+
+  // WebRTC 接続をクローズ
+  const pc = peerConnections.get(data.participantId);
+  if (pc) {
+    pc.close();
+    peerConnections.delete(data.participantId);
+  }
+  const audioEl = remoteAudioElements.get(data.participantId);
+  if (audioEl) {
+    audioEl.srcObject = null;
+    remoteAudioElements.delete(data.participantId);
+  }
+
+  participants.delete(data.participantId);
+  updateParticipantCount(participantsListEl.querySelectorAll('.participant-card').length);
+  appendSystemMessage('参加者が退出しました');
+});
+
+socket.on('participant-muted', (data) => {
+  const p = participants.get(data.participantId);
+  if (p) {
+    p.isMuted = data.isMuted;
+    updateParticipantCard(data.participantId);
+  }
+});
+
+socket.on('chat-message', (data) => {
+  appendChatMessage(data.nickname, data.message, data.timestamp, false);
+});
+
+socket.on('error', (data) => {
+  alert(data.message || 'エラーが発生しました');
+});
+
+// WebRTC シグナリング: Offer を受信
+socket.on('offer', async (data) => {
+  const { senderSocketId, offer } = data;
+  const pid = findParticipantIdBySocketId(senderSocketId);
+  if (!pid) {
+    console.warn('[webrtc] offer from unknown socket:', senderSocketId);
+    return;
+  }
+
+  const pc = createPeerConnection(pid, false);
+  try {
+    await pc.setRemoteDescription(offer);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+
+    const target = participants.get(pid);
+    if (target && target.socketId) {
+      socket.emit('answer', {
+        targetSocketId: target.socketId,
+        answer: pc.localDescription,
+      });
+    }
+  } catch (err) {
+    console.error('[webrtc] handleOffer error:', err);
+  }
+});
+
+// WebRTC シグナリング: Answer を受信
+socket.on('answer', async (data) => {
+  const { senderSocketId, answer } = data;
+  const pid = findParticipantIdBySocketId(senderSocketId);
+  if (!pid) return;
+
+  const pc = peerConnections.get(pid);
+  if (pc) {
+    try {
+      await pc.setRemoteDescription(answer);
+    } catch (err) {
+      console.error('[webrtc] handleAnswer error:', err);
+    }
+  }
+});
+
+// WebRTC シグナリング: ICE Candidate を受信
+socket.on('ice-candidate', async (data) => {
+  const { senderSocketId, candidate } = data;
+  const pid = findParticipantIdBySocketId(senderSocketId);
+  if (!pid) return;
+
+  const pc = peerConnections.get(pid);
+  if (pc) {
+    try {
+      await pc.addIceCandidate(candidate);
+    } catch (err) {
+      console.error('[webrtc] addIceCandidate error:', err);
+    }
+  }
+});
+
+// ルーム移動指示 (Rolling 統合時など)
+socket.on('room-move', (data) => {
+  console.log('[room-move]', data);
+  // ルーム移動時は WebRTC 接続を再構築する必要があるが、
+  // 今回はシグナリング再接続で対応。ページリロードするか、
+  // 同一タブ内で再 join する仕様にする。
+  alert('ルームが統合されました。ページを再読み込みします。');
+  window.location.reload();
+});
+
+// --- ミュートボタン ---
+muteBtn.addEventListener('click', () => {
+  isMuted = !isMuted;
+  updateMuteUI();
+  socket.emit('mute-toggle', { isMuted });
+});
+
+// --- 退出ボタン ---
+leaveBtn.addEventListener('click', () => {
+  if (confirm('ルームを退出しますか？')) {
+    // WebRTC 接続をクローズ
+    for (const [pid, pc] of peerConnections.entries()) {
+      pc.close();
+    }
+    peerConnections.clear();
+
+    if (localStream) {
+      localStream.getTracks().forEach((t) => t.stop());
+      localStream = null;
+    }
+
+    socket.emit('leave');
+    socket.disconnect();
+    localStorage.removeItem('itosan_room_id');
+    localStorage.removeItem('itosan_participant_id');
+    window.location.href = '/';
+  }
+});
+
+// --- チャット送信 ---
+chatSend.addEventListener('click', sendChatMessage);
+chatInput.addEventListener('keypress', (e) => {
+  if (e.key === 'Enter') sendChatMessage();
+});
+
+function sendChatMessage() {
+  const text = chatInput.value.trim();
+  if (!text) return;
+  socket.emit('chat-message', { message: text });
+  appendChatMessage('自分', text, Date.now(), true);
+  chatInput.value = '';
+  chatSend.disabled = true;
 }
+
+chatInput.addEventListener('input', () => {
+  chatSend.disabled = chatInput.value.trim().length === 0;
+});
+
+// --- 自己音量 (将来の WebRTC 音量制御用プレースホルダー) ---
+selfVolume.addEventListener('input', (e) => {
+  myVolume = parseInt(e.target.value, 10);
+});
