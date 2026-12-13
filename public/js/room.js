@@ -30,6 +30,7 @@ let myVolume = 100;
 let localStream = null;
 const participants = new Map(); // participantId -> { nickname, isMuted, socketId, volume }
 const peerConnections = new Map(); // participantId -> RTCPeerConnection
+const dataChannels = new Map(); // participantId -> RTCDataChannel (P2P チャット用)
 const remoteAudioElements = new Map(); // participantId -> HTMLAudioElement
 
 // --- WebRTC 設定 (STUN 公開サーバー; TURN は coturn 必要に応じて) ---
@@ -77,6 +78,18 @@ function createPeerConnection(pid, isInitiator) {
     });
   }
 
+  // データチャンネル作成 (P2P チャット)
+  if (isInitiator) {
+    const dc = pc.createDataChannel('chat', { negotiated: false });
+    setupDataChannel(dc, pid);
+  }
+
+  // リモートデータチャンネル受信
+  pc.ondatachannel = (event) => {
+    const dc = event.channel;
+    setupDataChannel(dc, pid);
+  };
+
   // リモートストリーム受信 -> 音声再生
   pc.ontrack = (event) => {
     const [remoteStream] = event.streams;
@@ -111,7 +124,6 @@ function createPeerConnection(pid, isInitiator) {
       .createOffer()
       .then((offer) => pc.setLocalDescription(offer))
       .then(() => {
-        // ICE 候補が少し集まるまで待ってから Offer を送信
         setTimeout(() => {
           const p = participants.get(pid);
           if (p && p.socketId && pc.signalingState === 'stable') {
@@ -126,6 +138,38 @@ function createPeerConnection(pid, isInitiator) {
   }
 
   return pc;
+}
+
+// --- データチャンネル設定 (P2P チャット) ---
+function setupDataChannel(dc, pid) {
+  dc.onopen = () => {
+    console.log('[dataclass] open:', pid);
+    chatSend.disabled = false;
+    chatInput.placeholder = 'メッセージを入力...';
+  };
+
+  dc.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.type === 'chat') {
+        const p = participants.get(pid);
+        appendChatMessage(p ? p.nickname : pid, msg.text, msg.timestamp, false);
+      }
+    } catch (e) {
+      appendChatMessage(participants.get(pid)?.nickname || pid, event.data, Date.now(), false);
+    }
+  };
+
+  dc.onclose = () => {
+    console.log('[dataclass] close:', pid);
+    dataChannels.delete(pid);
+  };
+
+  dc.onerror = (err) => {
+    console.error('[dataclass] error:', err);
+  };
+
+  dataChannels.set(pid, dc);
 }
 
 // --- リモート音声再生 ---
@@ -189,7 +233,6 @@ function updateMuteUI() {
   muteBtn.classList.toggle('bg-indigo-600', !isMuted);
   muteBtn.classList.toggle('bg-slate-400', isMuted);
 
-  // ローカルトラックの有効/無効
   if (localStream) {
     const track = localStream.getAudioTracks()[0];
     if (track) track.enabled = !isMuted;
@@ -308,7 +351,7 @@ function escapeHtml(str) {
   return div.innerHTML;
 }
 
-// --- チャット ---
+// --- チャット (P2P DataChannel) ---
 function appendChatMessage(name, text, timestamp, isMe) {
   const div = document.createElement('div');
   div.className = `flex ${isMe ? 'justify-end' : 'justify-start'} mb-1`;
@@ -337,7 +380,33 @@ function appendSystemMessage(text) {
   chatMessages.scrollTop = chatMessages.scrollHeight;
 }
 
-// --- Socket.io イベントハンドラ ---
+function sendChatMessage() {
+  const text = chatInput.value.trim();
+  if (!text) return;
+
+  const msg = JSON.stringify({ type: 'chat', text, timestamp: Date.now() });
+
+  // 全オープン DataChannel にブロードキャスト (P2P)
+  let sent = 0;
+  for (const [pid, dc] of dataChannels.entries()) {
+    if (dc.readyState === 'open') {
+      dc.send(msg);
+      sent++;
+    }
+  }
+
+  // 自分にも表示
+  appendChatMessage('自分', text, Date.now(), true);
+  chatInput.value = '';
+  chatSend.disabled = dataChannels.size === 0 || sent === 0 && dataChannels.size > 0 ? true : false;
+}
+
+chatInput.addEventListener('input', () => {
+  const hasOpenDC = Array.from(dataChannels.values()).some((dc) => dc.readyState === 'open');
+  chatSend.disabled = chatInput.value.trim().length === 0 || !hasOpenDC;
+});
+
+// --- Socket.io イベントハンドラ (シグナリング専用) ---
 
 socket.on('connect', () => {
   console.log('[room] connected:', socket.id);
@@ -373,8 +442,7 @@ socket.on('participant-joined', (data) => {
   appendSystemMessage(`${p.nickname || p.guestId} が参加しました`);
 
   // WebRTC: 新参加者との接続を張る (自分から Offer を送る)
-  const pc = createPeerConnection(p.id, true);
-  // イニシアターは Offer を作成し、createPeerConnection 内で送信する
+  createPeerConnection(p.id, true);
 });
 
 socket.on('participant-left', (data) => {
@@ -387,6 +455,11 @@ socket.on('participant-left', (data) => {
     pc.close();
     peerConnections.delete(data.participantId);
   }
+  const dc = dataChannels.get(data.participantId);
+  if (dc) {
+    dc.close();
+    dataChannels.delete(data.participantId);
+  }
   const audioEl = remoteAudioElements.get(data.participantId);
   if (audioEl) {
     audioEl.srcObject = null;
@@ -396,6 +469,10 @@ socket.on('participant-left', (data) => {
   participants.delete(data.participantId);
   updateParticipantCount(participantsListEl.querySelectorAll('.participant-card').length);
   appendSystemMessage('参加者が退出しました');
+
+  // チャット送信ボタンの有効/無効を再評価
+  const hasOpenDC = Array.from(dataChannels.values()).some((d) => d.readyState === 'open');
+  chatSend.disabled = chatInput.value.trim().length === 0 || !hasOpenDC;
 });
 
 socket.on('participant-muted', (data) => {
@@ -406,10 +483,7 @@ socket.on('participant-muted', (data) => {
   }
 });
 
-socket.on('chat-message', (data) => {
-  appendChatMessage(data.nickname, data.message, data.timestamp, false);
-});
-
+// エラー
 socket.on('error', (data) => {
   alert(data.message || 'エラーが発生しました');
 });
@@ -476,9 +550,6 @@ socket.on('ice-candidate', async (data) => {
 // ルーム移動指示 (Rolling 統合時など)
 socket.on('room-move', (data) => {
   console.log('[room-move]', data);
-  // ルーム移動時は WebRTC 接続を再構築する必要があるが、
-  // 今回はシグナリング再接続で対応。ページリロードするか、
-  // 同一タブ内で再 join する仕様にする。
   alert('ルームが統合されました。ページを再読み込みします。');
   window.location.reload();
 });
@@ -499,6 +570,11 @@ leaveBtn.addEventListener('click', () => {
     }
     peerConnections.clear();
 
+    for (const [pid, dc] of dataChannels.entries()) {
+      dc.close();
+    }
+    dataChannels.clear();
+
     if (localStream) {
       localStream.getTracks().forEach((t) => t.stop());
       localStream = null;
@@ -512,23 +588,10 @@ leaveBtn.addEventListener('click', () => {
   }
 });
 
-// --- チャット送信 ---
+// --- チャット送信ボタン ---
 chatSend.addEventListener('click', sendChatMessage);
 chatInput.addEventListener('keypress', (e) => {
   if (e.key === 'Enter') sendChatMessage();
-});
-
-function sendChatMessage() {
-  const text = chatInput.value.trim();
-  if (!text) return;
-  socket.emit('chat-message', { message: text });
-  appendChatMessage('自分', text, Date.now(), true);
-  chatInput.value = '';
-  chatSend.disabled = true;
-}
-
-chatInput.addEventListener('input', () => {
-  chatSend.disabled = chatInput.value.trim().length === 0;
 });
 
 // --- 自己音量 (将来の WebRTC 音量制御用プレースホルダー) ---
