@@ -37,6 +37,27 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_participants_room ON participants(room_id);
   CREATE INDEX IF NOT EXISTS idx_rooms_category ON rooms(category);
+
+  CREATE TABLE IF NOT EXISTS reports (
+    id TEXT PRIMARY KEY,
+    reporter_id TEXT NOT NULL,
+    reported_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS blocks (
+    id TEXT PRIMARY KEY,
+    blocker_id TEXT NOT NULL,
+    blocked_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_reports_reporter ON reports(reporter_id);
+  CREATE INDEX IF NOT EXISTS idx_reports_reported ON reports(reported_id);
+  CREATE INDEX IF NOT EXISTS idx_blocks_blocker ON blocks(blocker_id);
+  CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks(blocked_id);
 `);
 
 const now = () => Date.now();
@@ -219,6 +240,47 @@ export function deleteEmptyRooms() {
   db.prepare(`
     DELETE FROM rooms WHERE id NOT IN (SELECT DISTINCT room_id FROM participants)
   `).run();
+}
+
+/**
+ * 通報を記録
+ */
+export function createReport(reporterId, reportedId, roomId, reason) {
+  const id = uuidv4();
+  db.prepare(
+    'INSERT INTO reports (id, reporter_id, reported_id, room_id, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(id, reporterId, reportedId, roomId, reason, now());
+  return id;
+}
+
+/**
+ * ブロックを記録
+ */
+export function createBlock(blockerId, blockedId) {
+  const id = uuidv4();
+  db.prepare(
+    'INSERT INTO blocks (id, blocker_id, blocked_id, created_at) VALUES (?, ?, ?, ?)'
+  ).run(id, blockerId, blockedId, now());
+  return id;
+}
+
+/**
+ * ブロック状態を確認
+ */
+export function isBlocked(blockerId, blockedId) {
+  const row = db.prepare(
+    'SELECT id FROM blocks WHERE blocker_id = ? AND blocked_id = ?'
+  ).get(blockerId, blockedId);
+  return !!row;
+}
+
+/**
+ * ブロック一覧を取得
+ */
+export function getBlocks(blockerId) {
+  return db.prepare(
+    'SELECT blocked_id FROM blocks WHERE blocker_id = ?'
+  ).all(blockerId);
 }
 
 export { db, now };

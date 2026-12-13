@@ -22,6 +22,8 @@ import {
   getTwoThreePersonRooms,
   getParticipantCount,
   deleteEmptyRooms,
+  createReport,
+  createBlock,
 } from './db.js';
 
 const app = express();
@@ -203,6 +205,24 @@ io.on('connection', (socket) => {
       participantId: participant.id,
       isMuted: updated.is_muted === 1,
     });
+  });
+
+  // 通報
+  socket.on('report', (data) => {
+    const reporter = getParticipantBySocket(socket.id);
+    if (!reporter) return;
+    createReport(reporter.id, data.reportedId, reporter.room_id, data.reason);
+    socket.emit('report-sent', { success: true });
+    console.log(`[report] ${reporter.id} reported ${data.reportedId}: ${data.reason}`);
+  });
+
+  // ブロック
+  socket.on('block', (data) => {
+    const blocker = getParticipantBySocket(socket.id);
+    if (!blocker) return;
+    createBlock(blocker.id, data.blockedId);
+    socket.emit('block-sent', { success: true, blockedId: data.blockedId });
+    console.log(`[block] ${blocker.id} blocked ${data.blockedId}`);
   });
 
   // テキストチャットメッセージ（P2P中継、サーバーに保存しない）

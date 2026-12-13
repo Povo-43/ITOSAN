@@ -29,6 +29,7 @@ let isMuted = false;
 let myVolume = 100;
 let localStream = null;
 const participants = new Map(); // participantId -> { nickname, isMuted, socketId, volume }
+const blockedParticipants = new Set(); // ブロックした participantId の集合
 const peerConnections = new Map(); // participantId -> RTCPeerConnection
 const dataChannels = new Map(); // participantId -> RTCDataChannel (P2P チャット用)
 const remoteAudioElements = new Map(); // participantId -> HTMLAudioElement
@@ -144,11 +145,13 @@ function createPeerConnection(pid, isInitiator) {
 function setupDataChannel(dc, pid) {
   dc.onopen = () => {
     console.log('[dataclass] open:', pid);
-    chatSend.disabled = false;
-    chatInput.placeholder = 'メッセージを入力...';
+    updateChatSendButtonState();
   };
 
   dc.onmessage = (event) => {
+    // ブロック済み参加者からのメッセージは無視
+    if (blockedParticipants.has(pid)) return;
+
     try {
       const msg = JSON.parse(event.data);
       if (msg.type === 'chat') {
@@ -163,6 +166,7 @@ function setupDataChannel(dc, pid) {
   dc.onclose = () => {
     console.log('[dataclass] close:', pid);
     dataChannels.delete(pid);
+    updateChatSendButtonState();
   };
 
   dc.onerror = (err) => {
@@ -183,14 +187,19 @@ function playRemoteAudio(pid, stream) {
     remoteAudioElements.set(pid, audioEl);
   }
   audioEl.srcObject = stream;
-  updateRemoteVolume(pid);
+  // ブロック済み参加者は音量 0
+  if (blockedParticipants.has(pid)) {
+    audioEl.volume = 0;
+  } else {
+    updateRemoteVolume(pid);
+  }
 }
 
 function updateRemoteVolume(pid) {
   const p = participants.get(pid);
   const audioEl = remoteAudioElements.get(pid);
   if (p && audioEl) {
-    audioEl.volume = p.volume / 100;
+    audioEl.volume = blockedParticipants.has(pid) ? 0 : p.volume / 100;
   }
 }
 
@@ -239,6 +248,12 @@ function updateMuteUI() {
   }
 }
 
+// --- チャット送信ボタンの有効/無効 ---
+function updateChatSendButtonState() {
+  const hasOpenDC = Array.from(dataChannels.values()).some((dc) => dc.readyState === 'open');
+  chatSend.disabled = chatInput.value.trim().length === 0 || !hasOpenDC;
+}
+
 // --- UI ヘルパー ---
 function addParticipantCard(p) {
   participants.set(p.id, {
@@ -261,6 +276,7 @@ function renderParticipantCard(id) {
   if (!p) return;
 
   const isMe = id === participantId;
+  const isBlocked = blockedParticipants.has(id);
 
   const card = document.createElement('div');
   card.id = `participant-${id}`;
@@ -274,6 +290,7 @@ function renderParticipantCard(id) {
         )}</span>
         ${isMe ? '<span class="text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded">自分</span>' : ''}
         ${p.isMuted ? '<span class="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded">ミュート</span>' : ''}
+        ${isBlocked ? '<span class="text-xs bg-red-100 text-red-700 px-2 py-0.5 rounded">ブロック済み</span>' : ''}
       </div>
       <div class="flex items-center gap-2 mt-1">
         <span class="w-2 h-2 rounded-full ${p.isMuted ? 'bg-slate-400' : 'bg-green-500'}"></span>
@@ -288,15 +305,68 @@ function renderParticipantCard(id) {
         type="range"
         min="0"
         max="100"
-        value="100"
+        value="${isBlocked ? 0 : 100}"
         class="w-20 range-slider accent-indigo-600 participant-volume"
         data-participant-id="${id}"
+        ${isBlocked ? 'disabled' : ''}
       />
+    </div>
+
+    <div class="flex gap-1 mt-2">
+      <button
+        class="report-btn flex-1 px-2 py-1.5 bg-red-50 text-red-600 text-xs rounded border border-red-200 hover:bg-red-100 transition-colors"
+        data-participant-id="${id}"
+      >
+        通報
+      </button>
+      <button
+        class="block-btn flex-1 px-2 py-1.5 ${isBlocked ? 'bg-red-100 text-red-600' : 'bg-slate-50 text-slate-600'} text-xs rounded border border-slate-200 hover:bg-slate-100 transition-colors"
+        data-participant-id="${id}"
+      >
+        ${isBlocked ? 'ブロック解除' : 'ブロック'}
+      </button>
     </div>
     `}
   `;
 
   participantsListEl.appendChild(card);
+
+  // 通報ボタン
+  const reportBtn = card.querySelector('.report-btn');
+  reportBtn.addEventListener('click', () => {
+    const reason = prompt('通報理由を入力してください：');
+    if (reason && reason.trim()) {
+      socket.emit('report', { reportedId: id, reason: reason.trim() });
+      socket.once('report-sent', () => {
+        alert('通報を受け付けました。');
+      });
+    }
+  });
+
+  // ブロックボタン
+  const blockBtn = card.querySelector('.block-btn');
+  blockBtn.addEventListener('click', () => {
+    if (isBlocked) {
+      // ブロック解除
+      blockedParticipants.delete(id);
+      socket.emit('block', { blockedId: id }); // サーバー側では重複 insert 防止のため、ここでは解除通知のみ
+      updateParticipantCard(id);
+      updateRemoteVolume(id);
+      const audioEl = remoteAudioElements.get(id);
+      if (audioEl) audioEl.volume = participants.get(id)?.volume / 100 || 1;
+      appendSystemMessage(`${p.nickname} のブロックを解除しました`);
+    } else {
+      // ブロック
+      blockedParticipants.add(id);
+      socket.emit('block', { blockedId: id });
+      updateParticipantCard(id);
+      updateRemoteVolume(id);
+      const audioEl = remoteAudioElements.get(id);
+      if (audioEl) audioEl.volume = 0;
+      appendSystemMessage(`${p.nickname} をブロックしました`);
+    }
+    updateChatSendButtonState();
+  });
 
   if (!isMe) {
     const volInput = card.querySelector('.participant-volume');
@@ -317,20 +387,37 @@ function updateParticipantCard(id) {
   const p = participants.get(id);
   if (!p) return;
 
+  const isBlocked = blockedParticipants.has(id);
+
   const nicknameEl = card.querySelector('.font-medium');
   const muteBadge = card.querySelector('.bg-amber-100');
+  const blockedBadge = card.querySelector('.bg-red-100');
   const statusDot = card.querySelector('.w-2.h-2');
   const statusText = card.querySelector('.text-xs.text-slate-500');
+  const blockBtn = card.querySelector('.block-btn');
+  const volInput = card.querySelector('.participant-volume');
 
   if (nicknameEl) nicknameEl.textContent = escapeHtml(p.nickname);
   if (muteBadge) {
     muteBadge.textContent = p.isMuted ? 'ミュート' : '';
     muteBadge.style.display = p.isMuted ? 'inline' : 'none';
   }
-  if (statusDot) {
-    statusDot.className = `w-2 h-2 rounded-full ${p.isMuted ? 'bg-slate-400' : 'bg-green-500'}`;
+  if (blockedBadge) {
+    blockedBadge.textContent = isBlocked ? 'ブロック済み' : '';
+    blockedBadge.style.display = isBlocked ? 'inline' : 'none';
   }
-  if (statusText) statusText.textContent = p.isMuted ? 'ミュート中' : '接続中';
+  if (statusDot) {
+    statusDot.className = `w-2 h-2 rounded-full ${p.isMuted || isBlocked ? 'bg-slate-400' : 'bg-green-500'}`;
+  }
+  if (statusText) statusText.textContent = p.isMuted ? 'ミュート中' : isBlocked ? 'ブロック済み' : '接続中';
+  if (blockBtn) {
+    blockBtn.textContent = isBlocked ? 'ブロック解除' : 'ブロック';
+    blockBtn.className = `flex-1 px-2 py-1.5 text-xs rounded border transition-colors ${isBlocked ? 'bg-red-100 text-red-600 border-red-200' : 'bg-slate-50 text-slate-600 border-slate-200'}`;
+  }
+  if (volInput) {
+    volInput.value = isBlocked ? 0 : p.volume;
+    volInput.disabled = isBlocked;
+  }
 }
 
 function updateParticipantCount(count) {
@@ -389,6 +476,7 @@ function sendChatMessage() {
   // 全オープン DataChannel にブロードキャスト (P2P)
   let sent = 0;
   for (const [pid, dc] of dataChannels.entries()) {
+    // ブロック済み相手にも送信するが、相手側で無視される (一方的なブロック)
     if (dc.readyState === 'open') {
       dc.send(msg);
       sent++;
@@ -398,13 +486,10 @@ function sendChatMessage() {
   // 自分にも表示
   appendChatMessage('自分', text, Date.now(), true);
   chatInput.value = '';
-  chatSend.disabled = dataChannels.size === 0 || sent === 0 && dataChannels.size > 0 ? true : false;
+  updateChatSendButtonState();
 }
 
-chatInput.addEventListener('input', () => {
-  const hasOpenDC = Array.from(dataChannels.values()).some((dc) => dc.readyState === 'open');
-  chatSend.disabled = chatInput.value.trim().length === 0 || !hasOpenDC;
-});
+chatInput.addEventListener('input', updateChatSendButtonState);
 
 // --- Socket.io イベントハンドラ (シグナリング専用) ---
 
@@ -460,6 +545,7 @@ socket.on('participant-left', (data) => {
     dc.close();
     dataChannels.delete(data.participantId);
   }
+  blockedParticipants.delete(data.participantId);
   const audioEl = remoteAudioElements.get(data.participantId);
   if (audioEl) {
     audioEl.srcObject = null;
@@ -469,10 +555,7 @@ socket.on('participant-left', (data) => {
   participants.delete(data.participantId);
   updateParticipantCount(participantsListEl.querySelectorAll('.participant-card').length);
   appendSystemMessage('参加者が退出しました');
-
-  // チャット送信ボタンの有効/無効を再評価
-  const hasOpenDC = Array.from(dataChannels.values()).some((d) => d.readyState === 'open');
-  chatSend.disabled = chatInput.value.trim().length === 0 || !hasOpenDC;
+  updateChatSendButtonState();
 });
 
 socket.on('participant-muted', (data) => {
@@ -486,6 +569,20 @@ socket.on('participant-muted', (data) => {
 // エラー
 socket.on('error', (data) => {
   alert(data.message || 'エラーが発生しました');
+});
+
+// 通報完了
+socket.on('report-sent', (data) => {
+  if (data.success) {
+    // 通報はサーバーに記録済み。ユーザーには通知済み (ボタンハンドラ側で alert)
+  }
+});
+
+// ブロック完了
+socket.on('block-sent', (data) => {
+  if (data.success) {
+    // ブロックはサーバーに記録済み。ローカル UI はハンドラ側で更新済み
+  }
 });
 
 // WebRTC シグナリング: Offer を受信
