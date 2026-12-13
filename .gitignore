@@ -4,5 +4,7 @@ yarn-debug.log
 yarn-error.log
 package-lock.json
 *.db
+*.db-wal
+*.db-shm
 .env
 .DS_Store
