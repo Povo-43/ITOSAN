@@ -1,0 +1,256 @@
+import express from 'express';
+import { createServer } from 'node:http';
+import { Server } from 'socket.io';
+import cors from 'cors';
+import path from 'node:path';
+
+import {
+  createGuest,
+  createRoom,
+  getRoom,
+  getRoomsByCategory,
+  addParticipant,
+  getParticipant,
+  getParticipantBySocket,
+  getParticipantsInRoom,
+  removeParticipant,
+  setMute,
+  setSocketId,
+  clearSocketId,
+  getOnePersonRooms,
+  getTwoThreePersonRooms,
+  getParticipantCount,
+  deleteEmptyRooms,
+} from './db.js';
+
+const app = express();
+app.use(cors());
+app.use(express.static(path.resolve(process.cwd(), 'public')));
+
+const httpServer = createServer(app);
+const io = new Server(httpServer, {
+  cors: {
+    origin: '*',
+    methods: ['GET', 'POST'],
+  },
+});
+
+const PORT = process.env.PORT || 3000;
+
+/**
+ * ルーム参加者一覧を整形して返す
+ */
+function formatParticipants(roomId) {
+  const participants = getParticipantsInRoom(roomId);
+  return participants.map((p) => ({
+    id: p.id,
+    guestId: p.guest_id,
+    nickname: p.nickname || '',
+    gender: p.gender || '',
+    age: p.age || '',
+    isMuted: p.is_muted === 1,
+    socketId: p.socket_id,
+    joinedAt: p.joined_at,
+  }));
+}
+
+/**
+ * マッチング: 指定カテゴリ・モードで参加可能なルームを見つける
+ * 優先順位:
+ *  1. 同じカテゴリの1人ルーム (fixed)
+ *  2. 同じカテゴリの2〜3人ルーム (rolling)
+ *  3. 新規作成
+ */
+function findOrCreateRoom(category, mode) {
+  // 優先度1: 同じカテゴリの1人ルーム
+  const onePersonRooms = getOnePersonRooms(category);
+  if (onePersonRooms.length > 0) {
+    return onePersonRooms[0];
+  }
+
+  // 優先度2: 同じカテゴリの2〜3人ルーム
+  const twoThreeRooms = getTwoThreePersonRooms(category);
+  if (twoThreeRooms.length > 0) {
+    return twoThreeRooms[0];
+  }
+
+  // 優先度3: 新規作成
+  return createRoom(category, mode);
+}
+
+/**
+ * ルームに参加させる
+ */
+function joinRoom(socket, { guestId, nickname, gender, age, category, mode = 'rolling' }) {
+  // ゲストIDがなければ発行
+  if (!guestId) {
+    guestId = createGuest();
+  }
+
+  const room = findOrCreateRoom(category, mode);
+
+  // 定員チェック（最大4人）
+  const count = getParticipantCount(room.id);
+  if (count >= 4) {
+    // 定員いっぱいなら新規作成
+    const newRoom = createRoom(category, mode);
+    const participant = addParticipant(newRoom.id, guestId, nickname, gender, age, socket.id);
+    setSocketId(participant.id, socket.id);
+    socket.join(newRoom.id);
+    return { room: newRoom, participant };
+  }
+
+  const participant = addParticipant(room.id, guestId, nickname, gender, age, socket.id);
+  setSocketId(participant.id, socket.id);
+  socket.join(room.id);
+  return { room, participant };
+}
+
+// 接続処理
+io.on('connection', (socket) => {
+  console.log(`[socket] connected: ${socket.id}`);
+
+  // ゲストID発行
+  socket.on('create-guest', () => {
+    const id = createGuest();
+    socket.emit('guest-created', { guestId: id });
+  });
+
+  // 参加
+  socket.on('join', (data) => {
+    try {
+      const { room, participant } = joinRoom(socket, data);
+
+      // 自身に参加成功を返す
+      socket.emit('joined', {
+        roomId: room.id,
+        participantId: participant.id,
+        guestId: participant.guest_id,
+        category: room.category,
+        mode: room.mode,
+      });
+
+      // ルーム内の既存参加者に新参加者を通知
+      const others = formatParticipants(room.id).filter((p) => p.id !== participant.id);
+      socket.to(room.id).emit('participant-joined', {
+        participant: {
+          id: participant.id,
+          guestId: participant.guest_id,
+          nickname: participant.nickname,
+          gender: participant.gender,
+          age: participant.age,
+          isMuted: participant.is_muted === 1,
+          socketId: participant.socket_id,
+          joinedAt: participant.joined_at,
+        },
+      });
+
+      // 自身に既存参加者一覧を返す
+      socket.emit('participants-list', { participants: others });
+
+      console.log(`[join] ${participant.nickname || participant.guestId} -> room ${room.id}`);
+    } catch (err) {
+      console.error('[join] error:', err);
+      socket.emit('error', { message: '参加処理に失敗しました' });
+    }
+  });
+
+  // ミュート状態変更
+  socket.on('mute-toggle', (data) => {
+    const participant = getParticipantBySocket(socket.id);
+    if (!participant) return;
+
+    const updated = setMute(participant.id, data.isMuted);
+    socket.to(participant.room_id).emit('participant-muted', {
+      participantId: participant.id,
+      isMuted: updated.is_muted === 1,
+    });
+  });
+
+  // テキストチャットメッセージ（P2P中継、サーバーに保存しない）
+  socket.on('chat-message', (data) => {
+    const participant = getParticipantBySocket(socket.id);
+    if (!participant) return;
+
+    socket.to(participant.room_id).emit('chat-message', {
+      participantId: participant.id,
+      nickname: participant.nickname || participant.guest_id,
+      message: data.message,
+      timestamp: Date.now(),
+    });
+  });
+
+  // WebRTC シグナリング: Offer
+  socket.on('offer', (data) => {
+    const { targetSocketId, offer } = data;
+    io.to(targetSocketId).emit('offer', {
+      senderSocketId: socket.id,
+      offer,
+    });
+  });
+
+  // WebRTC シグナリング: Answer
+  socket.on('answer', (data) => {
+    const { targetSocketId, answer } = data;
+    io.to(targetSocketId).emit('answer', {
+      senderSocketId: socket.id,
+      answer,
+    });
+  });
+
+  // WebRTC シグナリング: ICE Candidate
+  socket.on('ice-candidate', (data) => {
+    const { targetSocketId, candidate } = data;
+    io.to(targetSocketId).emit('ice-candidate', {
+      senderSocketId: socket.id,
+      candidate,
+    });
+  });
+
+  // 退出
+  socket.on('leave', () => {
+    const participant = getParticipantBySocket(socket.id);
+    if (!participant) return;
+
+    const roomId = participant.room_id;
+    const participantId = participant.id;
+
+    socket.leave(roomId);
+    removeParticipant(participantId);
+
+    socket.to(roomId).emit('participant-left', {
+      participantId,
+      roomId,
+    });
+
+    // 空のルームを削除
+    deleteEmptyRooms();
+
+    console.log(`[leave] ${participant.nickname || participant.guestId} <- room ${roomId}`);
+  });
+
+  // 切断時の処理
+  socket.on('disconnect', () => {
+    clearSocketId(socket.id);
+    const participant = getParticipantBySocket(socket.id);
+    if (!participant) return;
+
+    const roomId = participant.room_id;
+    const participantId = participant.id;
+
+    removeParticipant(participantId);
+
+    io.to(roomId).emit('participant-left', {
+      participantId,
+      roomId,
+    });
+
+    deleteEmptyRooms();
+
+    console.log(`[disconnect] socket ${socket.id} cleaned up`);
+  });
+});
+
+httpServer.listen(PORT, () => {
+  console.log(`ITOSAN server listening on http://localhost:${PORT}`);
+});

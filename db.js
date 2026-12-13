@@ -1,0 +1,195 @@
+import { DatabaseSync } from 'node:sqlite';
+import { v4 as uuidv4 } from 'uuid';
+import path from 'node:path';
+
+const DB_PATH = path.resolve(process.cwd(), 'itosan.db');
+
+const db = new DatabaseSync(DB_PATH);
+
+// テーブル初期化
+db.exec(`
+  CREATE TABLE IF NOT EXISTS guests (
+    id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS rooms (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'rolling',
+    max_participants INTEGER NOT NULL DEFAULT 4,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS participants (
+    id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL,
+    guest_id TEXT NOT NULL,
+    nickname TEXT,
+    gender TEXT,
+    age TEXT,
+    is_muted INTEGER NOT NULL DEFAULT 0,
+    socket_id TEXT,
+    joined_at INTEGER NOT NULL,
+    FOREIGN KEY (room_id) REFERENCES rooms(id),
+    FOREIGN KEY (guest_id) REFERENCES guests(id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_participants_room ON participants(room_id);
+  CREATE INDEX IF NOT EXISTS idx_rooms_category ON rooms(category);
+`);
+
+const now = () => Date.now();
+
+/**
+ * ゲストIDを発行（または既存のものを返す）
+ */
+export function createGuest() {
+  const id = uuidv4();
+  db.prepare('INSERT INTO guests (id, created_at) VALUES (?, ?)').run(id, now());
+  return id;
+}
+
+/**
+ * ルームを作成
+ */
+export function createRoom(category, mode = 'rolling') {
+  const id = uuidv4();
+  db.prepare(
+    'INSERT INTO rooms (id, category, mode, max_participants, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(id, category, mode, 4, now());
+  return getRoom(id);
+}
+
+/**
+ * ルームを取得
+ */
+export function getRoom(id) {
+  return db.prepare('SELECT * FROM rooms WHERE id = ?').get(id);
+}
+
+/**
+ * 指定カテゴリのルーム一覧を取得（参加者数付き）
+ */
+export function getRoomsByCategory(category) {
+  return db.prepare(`
+    SELECT r.*, COUNT(p.id) AS participant_count
+    FROM rooms r
+    LEFT JOIN participants p ON p.room_id = r.id
+    WHERE r.category = ?
+    GROUP BY r.id
+    ORDER BY r.created_at ASC
+  `).all(category);
+}
+
+/**
+ * 参加者をルームに追加
+ */
+export function addParticipant(roomId, guestId, nickname, gender, age, socketId) {
+  const id = uuidv4();
+  db.prepare(
+    'INSERT INTO participants (id, room_id, guest_id, nickname, gender, age, socket_id, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run(id, roomId, guestId, nickname, gender, age, socketId, now());
+  return getParticipant(id);
+}
+
+/**
+ * 参加者を取得
+ */
+export function getParticipant(id) {
+  return db.prepare('SELECT * FROM participants WHERE id = ?').get(id);
+}
+
+/**
+ * 参加者を socket_id で取得
+ */
+export function getParticipantBySocket(socketId) {
+  return db.prepare('SELECT * FROM participants WHERE socket_id = ?').get(socketId);
+}
+
+/**
+ * ルームの参加者一覧を取得
+ */
+export function getParticipantsInRoom(roomId) {
+  return db.prepare('SELECT * FROM participants WHERE room_id = ? ORDER BY joined_at ASC').all(roomId);
+}
+
+/**
+ * 参加者を削除（退出）
+ */
+export function removeParticipant(id) {
+  const p = getParticipant(id);
+  db.prepare('DELETE FROM participants WHERE id = ?').run(id);
+  return p;
+}
+
+/**
+ * ミュート状態を更新
+ */
+export function setMute(participantId, isMuted) {
+  db.prepare('UPDATE participants SET is_muted = ? WHERE id = ?').run(isMuted ? 1 : 0, participantId);
+  return getParticipant(participantId);
+}
+
+/**
+ * ソケットIDを更新
+ */
+export function setSocketId(participantId, socketId) {
+  db.prepare('UPDATE participants SET socket_id = ? WHERE id = ?').run(socketId, participantId);
+}
+
+/**
+ * ソケット切断時に参加者をクリア
+ */
+export function clearSocketId(socketId) {
+  db.prepare('UPDATE participants SET socket_id = NULL WHERE socket_id = ?').run(socketId);
+}
+
+/**
+ * 1人ルームを取得（同じカテゴリ）
+ */
+export function getOnePersonRooms(category) {
+  return db.prepare(`
+    SELECT r.*, COUNT(p.id) AS participant_count
+    FROM rooms r
+    LEFT JOIN participants p ON p.room_id = r.id
+    WHERE r.category = ? AND r.mode = 'fixed'
+    GROUP BY r.id
+    HAVING participant_count = 1
+    ORDER BY r.created_at ASC
+  `).all(category);
+}
+
+/**
+ * 2〜3人ルームを取得（同じカテゴリ）
+ */
+export function getTwoThreePersonRooms(category) {
+  return db.prepare(`
+    SELECT r.*, COUNT(p.id) AS participant_count
+    FROM rooms r
+    LEFT JOIN participants p ON p.room_id = r.id
+    WHERE r.category = ? AND r.mode = 'rolling'
+    GROUP BY r.id
+    HAVING participant_count >= 2 AND participant_count <= 3
+    ORDER BY r.created_at ASC
+  `).all(category);
+}
+
+/**
+ * ルームの参加者数を取得
+ */
+export function getParticipantCount(roomId) {
+  const row = db.prepare('SELECT COUNT(*) AS cnt FROM participants WHERE room_id = ?').get(roomId);
+  return row.cnt;
+}
+
+/**
+ * 空のルームを削除（参加者0になったルーム）
+ */
+export function deleteEmptyRooms() {
+  db.prepare(`
+    DELETE FROM rooms WHERE id NOT IN (SELECT DISTINCT room_id FROM participants)
+  `).run();
+}
+
+export { db, now };

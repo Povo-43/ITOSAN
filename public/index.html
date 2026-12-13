@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ITOSAN - 登録不要音声通話</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+  <style>
+    body { font-family: 'Noto Sans JP', sans-serif; }
+  </style>
+</head>
+<body class="bg-slate-50 min-h-screen flex flex-col items-center justify-center p-4">
+
+  <div class="w-full max-w-md bg-white rounded-2xl shadow-xl p-8 border border-slate-100">
+    <!-- ロゴ -->
+    <div class="flex items-center gap-2 mb-6">
+      <div class="w-10 h-10 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-bold text-lg">
+        IT
+      </div>
+      <h1 class="text-2xl font-bold text-slate-900 tracking-tight">ITOSAN</h1>
+    </div>
+
+    <p class="text-slate-600 text-sm mb-6 text-center">
+      URLにアクセスするだけで、知らない誰かと最大4人の音声通話ができます。<br />
+      登録不要・ニックネームなどはすべて任意です。
+    </p>
+
+    <!-- フォーム -->
+    <form id="join-form" class="space-y-4">
+      <!-- ニックネーム -->
+      <div>
+        <label class="block text-sm font-medium text-slate-700 mb-1">ニックネーム（任意）</label>
+        <input
+          type="text"
+          id="nickname"
+          placeholder="例：山田太郎"
+          class="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition-all"
+        />
+      </div>
+
+      <!-- 性別 -->
+      <div>
+        <label class="block text-sm font-medium text-slate-700 mb-1">性別（任意）</label>
+        <div class="flex gap-3">
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="radio" name="gender" value="male" class="accent-indigo-600" />
+            <span class="text-sm text-slate-600">男性</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="radio" name="gender" value="female" class="accent-indigo-600" />
+            <span class="text-sm text-slate-600">女性</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="radio" name="gender" value="other" class="accent-indigo-600" checked />
+            <span class="text-sm text-slate-600">指定しない</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- 年齢 -->
+      <div>
+        <label class="block text-sm font-medium text-slate-700 mb-1">年齢（任意）</label>
+        <input
+          type="number"
+          id="age"
+          min="0"
+          max="150"
+          placeholder="例：25"
+          class="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition-all"
+        />
+      </div>
+
+      <!-- カテゴリ -->
+      <div>
+        <label class="block text-sm font-medium text-slate-700 mb-2">カテゴリ</label>
+        <div class="grid grid-cols-2 gap-2">
+          <button type="button" class="category-btn px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-700 hover:bg-indigo-50 hover:border-indigo-200 transition-all selected-category" data-category="study">勉強</button>
+          <button type="button" class="category-btn px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-700 hover:bg-indigo-50 hover:border-indigo-200 transition-all" data-category="work">作業</button>
+          <button type="button" class="category-btn px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-700 hover:bg-indigo-50 hover:border-indigo-200 transition-all" data-category="chat">雑談</button>
+          <button type="button" class="category-btn px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-700 hover:bg-indigo-50 hover:border-indigo-200 transition-all" data-category="create">創作</button>
+        </div>
+        <input type="hidden" id="category" value="study" />
+      </div>
+
+      <!-- ルーム形式 -->
+      <div>
+        <label class="block text-sm font-medium text-slate-700 mb-2">ルーム形式</label>
+        <div class="flex gap-2">
+          <label class="flex-1 flex items-center gap-2 cursor-pointer bg-white border border-slate-200 rounded-lg p-3 hover:bg-indigo-50 transition-all">
+            <input type="radio" name="mode" value="fixed" class="accent-indigo-600" />
+            <span class="text-sm text-slate-600">Fixed<br /><span class="text-xs text-slate-400">参加者固定</span></span>
+          </label>
+          <label class="flex-1 flex items-center gap-2 cursor-pointer bg-white border border-slate-200 rounded-lg p-3 hover:bg-indigo-50 transition-all checked:bg-indigo-50 checked:border-indigo-200">
+            <input type="radio" name="mode" value="rolling" class="accent-indigo-600" checked />
+            <span class="text-sm text-slate-600">Rolling<br /><span class="text-xs text-slate-400">空席自動補充</span></span>
+          </label>
+        </div>
+      </div>
+
+      <!-- 参加ボタン -->
+      <button
+        type="submit"
+        id="join-btn"
+        class="w-full py-3.5 bg-indigo-600 text-white rounded-lg font-semibold text-lg hover:bg-indigo-700 active:bg-indigo-800 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+      >
+        音声通話に参加
+      </button>
+    </form>
+
+    <p class="text-xs text-slate-400 text-center mt-6">
+      ITOSANはその場限りの偶然の交流を重視する軽量な音声交流サービスです。
+    </p>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/js/main.js"></script>
+</body>
+</html>
