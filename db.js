@@ -146,14 +146,38 @@ export function clearSocketId(socketId) {
 }
 
 /**
- * 1人ルームを取得（同じカテゴリ）
+ * 1人ルームを取得（同じカテゴリ・モード）
+ * mode を指定すればそのモードのみ、省略すれば全モード対象
  */
-export function getOnePersonRooms(category) {
+export function getOnePersonRooms(category, mode) {
+  if (mode === 'fixed') {
+    return db.prepare(`
+      SELECT r.*, COUNT(p.id) AS participant_count
+      FROM rooms r
+      LEFT JOIN participants p ON p.room_id = r.id
+      WHERE r.category = ? AND r.mode = 'fixed'
+      GROUP BY r.id
+      HAVING participant_count = 1
+      ORDER BY r.created_at ASC
+    `).all(category);
+  }
+  if (mode === 'rolling') {
+    return db.prepare(`
+      SELECT r.*, COUNT(p.id) AS participant_count
+      FROM rooms r
+      LEFT JOIN participants p ON p.room_id = r.id
+      WHERE r.category = ? AND r.mode = 'rolling'
+      GROUP BY r.id
+      HAVING participant_count = 1
+      ORDER BY r.created_at ASC
+    `).all(category);
+  }
+  // モード指定なし：全モードの1人ルーム
   return db.prepare(`
     SELECT r.*, COUNT(p.id) AS participant_count
     FROM rooms r
     LEFT JOIN participants p ON p.room_id = r.id
-    WHERE r.category = ? AND r.mode = 'fixed'
+    WHERE r.category = ?
     GROUP BY r.id
     HAVING participant_count = 1
     ORDER BY r.created_at ASC
@@ -161,18 +185,23 @@ export function getOnePersonRooms(category) {
 }
 
 /**
- * 2〜3人ルームを取得（同じカテゴリ）
+ * 2〜3人ルームを取得（同じカテゴリ・モード）
+ * Fixed モードは参加者固定なので、空席があっても補充対象外（Rolling のみ）
  */
-export function getTwoThreePersonRooms(category) {
-  return db.prepare(`
-    SELECT r.*, COUNT(p.id) AS participant_count
-    FROM rooms r
-    LEFT JOIN participants p ON p.room_id = r.id
-    WHERE r.category = ? AND r.mode = 'rolling'
-    GROUP BY r.id
-    HAVING participant_count >= 2 AND participant_count <= 3
-    ORDER BY r.created_at ASC
-  `).all(category);
+export function getTwoThreePersonRooms(category, mode) {
+  if (mode === 'rolling') {
+    return db.prepare(`
+      SELECT r.*, COUNT(p.id) AS participant_count
+      FROM rooms r
+      LEFT JOIN participants p ON p.room_id = r.id
+      WHERE r.category = ? AND r.mode = 'rolling'
+      GROUP BY r.id
+      HAVING participant_count >= 2 AND participant_count <= 3
+      ORDER BY r.created_at ASC
+    `).all(category);
+  }
+  // Fixed モードでは 2〜3人ルームへの新規参加は行わない
+  return [];
 }
 
 /**

@@ -4,6 +4,7 @@ import { Server } from 'socket.io';
 import cors from 'cors';
 import path from 'node:path';
 
+import { db } from './db.js';
 import {
   createGuest,
   createRoom,
@@ -57,25 +58,62 @@ function formatParticipants(roomId) {
 /**
  * マッチング: 指定カテゴリ・モードで参加可能なルームを見つける
  * 優先順位:
- *  1. 同じカテゴリの1人ルーム (fixed)
- *  2. 同じカテゴリの2〜3人ルーム (rolling)
+ *  1. 同じカテゴリ・同じモードの1人ルーム
+ *  2. 同じカテゴリ・同じモードの2〜3人ルーム (Rolling のみ)
  *  3. 新規作成
  */
 function findOrCreateRoom(category, mode) {
-  // 優先度1: 同じカテゴリの1人ルーム
-  const onePersonRooms = getOnePersonRooms(category);
+  // 優先度1: 同じカテゴリ・同じモードの1人ルーム
+  const onePersonRooms = getOnePersonRooms(category, mode);
   if (onePersonRooms.length > 0) {
     return onePersonRooms[0];
   }
 
-  // 優先度2: 同じカテゴリの2〜3人ルーム
-  const twoThreeRooms = getTwoThreePersonRooms(category);
+  // 優先度2: 同じカテゴリ・同じモードの2〜3人ルーム (Rolling のみ)
+  const twoThreeRooms = getTwoThreePersonRooms(category, mode);
   if (twoThreeRooms.length > 0) {
     return twoThreeRooms[0];
   }
 
   // 優先度3: 新規作成
   return createRoom(category, mode);
+}
+
+/**
+ * Rolling モード: 1人になったルーム同士を自動統合
+ * 移動先への接続が成功してから旧ルームを解放する仕様に沿い、
+ * サーバー側では参加者を移動先ルームに振り替える指示を出す
+ */
+function consolidateRollingRooms() {
+  const onePersonRooms = getOnePersonRooms(null, 'rolling');
+  if (onePersonRooms.length < 2) return;
+
+  // 2つ以上の1人ルームがある場合、最初の2つを統合
+  const [roomA, roomB] = onePersonRooms.slice(0, 2);
+  const participantsA = getParticipantsInRoom(roomA.id);
+  const participantsB = getParticipantsInRoom(roomB.id);
+
+  // 参加者全員を roomA に集約（roomB の参加者を roomA に移動）
+  for (const p of participantsB) {
+    db.prepare('UPDATE participants SET room_id = ? WHERE id = ?').run(roomA.id, p.id);
+    // シグナリングでルーム移動を通知
+    io.to(p.socket_id).emit('room-move', {
+      fromRoomId: roomB.id,
+      toRoomId: roomA.id,
+      participantId: p.id,
+    });
+    // Socket.io のルームも切り替え
+    const sock = io.sockets.sockets.get(p.socket_id);
+    if (sock) {
+      sock.leave(roomB.id);
+      sock.join(roomA.id);
+    }
+  }
+
+  // roomB は参加者0になったので削除対象に
+  deleteEmptyRooms();
+
+  console.log(`[consolidate] merged room ${roomB.id} into ${roomA.id}`);
 }
 
 /**
@@ -226,6 +264,9 @@ io.on('connection', (socket) => {
     // 空のルームを削除
     deleteEmptyRooms();
 
+    // Rolling モード: 1人ルーム同士を自動統合
+    consolidateRollingRooms();
+
     console.log(`[leave] ${participant.nickname || participant.guestId} <- room ${roomId}`);
   });
 
@@ -246,6 +287,9 @@ io.on('connection', (socket) => {
     });
 
     deleteEmptyRooms();
+
+    // Rolling モード: 1人ルーム同士を自動統合
+    consolidateRollingRooms();
 
     console.log(`[disconnect] socket ${socket.id} cleaned up`);
   });
