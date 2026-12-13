@@ -287,4 +287,65 @@ export function getBlocks(blockerId) {
   ).all(blockerId);
 }
 
+/**
+ * 設定テーブル初期化
+ */
+db.exec(`
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+`);
+
+/**
+ * 設定値を取得
+ */
+export function getSetting(key, defaultValue = null) {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+  return row ? row.value : defaultValue;
+}
+
+/**
+ * 設定値を保存
+ */
+export function setSetting(key, value) {
+  const existing = db.prepare('SELECT key FROM settings WHERE key = ?').get(key);
+  if (existing) {
+    db.prepare(
+      'UPDATE settings SET value = ?, updated_at = ? WHERE key = ?'
+    ).run(value, now(), key);
+  } else {
+    db.prepare(
+      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)'
+    ).run(key, value, now());
+  }
+  return { key, value };
+}
+
+/**
+ * 全設定を取得
+ */
+export function getAllSettings() {
+  return db.prepare('SELECT key, value FROM settings').all();
+}
+
+/**
+ * デフォルト設定をシード（存在しない場合のみ）
+ */
+export function seedDefaultSettings() {
+  const defaults = {
+    max_participants_per_room: '4',
+    rate_limit_per_ip_per_sec: '20',
+    sqlite_busy_timeout_ms: '5000',
+    enable_room_consolidation: 'true',
+    default_mic_state: 'on',
+  };
+  for (const [key, value] of Object.entries(defaults)) {
+    if (!getSetting(key)) {
+      setSetting(key, value);
+    }
+  }
+}
+
 export { db, now };

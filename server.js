@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { Server } from 'socket.io';
 import cors from 'cors';
 import path from 'node:path';
+import fs from 'node:fs';
 
 import { db } from './db.js';
 import {
@@ -24,8 +25,14 @@ import {
   deleteEmptyRooms,
   createReport,
   createBlock,
+  getSetting,
+  setSetting,
+  getAllSettings,
+  seedDefaultSettings,
 } from './db.js';
 
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const PORT = process.env.PORT || 3000;
 const app = express();
 app.use(cors({ origin: CORS_ORIGIN }));
 app.use((req, res, next) => {
@@ -35,6 +42,153 @@ app.use((req, res, next) => {
   }
   next();
 });
+app.use(express.json());
+
+// 管理画面API: 統計
+app.get('/api/admin/stats', (_req, res) => {
+  try {
+    const totalGuests = db.prepare('SELECT COUNT(*) AS c FROM guests').get().c;
+    const totalRooms = db.prepare('SELECT COUNT(*) AS c FROM rooms').get().c;
+    const activeRooms = db.prepare(`
+      SELECT COUNT(DISTINCT room_id) AS c FROM participants
+    `).get().c;
+    const totalReports = db.prepare('SELECT COUNT(*) AS c FROM reports').get().c;
+    const totalBlocks = db.prepare('SELECT COUNT(*) AS c FROM blocks').get().c;
+    const totalParticipants = db.prepare('SELECT COUNT(*) AS c FROM participants').get().c;
+
+    const roomsByCategory = db.prepare(`
+      SELECT category, COUNT(*) AS c FROM rooms GROUP BY category ORDER BY c DESC
+    `).all();
+
+    const roomsByMode = db.prepare(`
+      SELECT mode, COUNT(*) AS c FROM rooms GROUP BY mode
+    `).all();
+
+    // 過去24時間のゲスト増加
+    const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
+    const newGuests24h = db.prepare(
+      'SELECT COUNT(*) AS c FROM guests WHERE created_at >= ?'
+    ).get(dayAgo).c;
+
+    res.json({
+      totalGuests,
+      totalRooms,
+      activeRooms,
+      totalParticipants,
+      totalReports,
+      totalBlocks,
+      newGuests24h,
+      roomsByCategory,
+      roomsByMode,
+    });
+  } catch (err) {
+    console.error('[admin stats] error:', err);
+    res.status(500).json({ error: 'Failed to load stats' });
+  }
+});
+
+// 管理画面API: 設定取得
+app.get('/api/admin/settings', (_req, res) => {
+  try {
+    const settings = getAllSettings();
+    const map = {};
+    for (const s of settings) {
+      map[s.key] = s.value;
+    }
+    res.json(map);
+  } catch (err) {
+    console.error('[admin settings] error:', err);
+    res.status(500).json({ error: 'Failed to load settings' });
+  }
+});
+
+// 管理画面API: 設定更新
+app.post('/api/admin/settings', (req, res) => {
+  try {
+    const { key, value } = req.body;
+    if (!key || value === undefined) {
+      return res.status(400).json({ error: 'key and value required' });
+    }
+    setSetting(key, String(value));
+    res.json({ success: true, key, value });
+  } catch (err) {
+    console.error('[admin settings update] error:', err);
+    res.status(500).json({ error: 'Failed to update setting' });
+  }
+});
+
+// 管理画面API: 空ルーム削除メンテナンス
+app.post('/api/admin/maintenance/clear-empty-rooms', (_req, res) => {
+  try {
+    const result = deleteEmptyRooms();
+    res.json({ success: true, deleted: result.changes });
+  } catch (err) {
+    console.error('[admin maintenance] error:', err);
+    res.status(500).json({ error: 'Maintenance failed' });
+  }
+});
+
+// 管理画面API: 環境変数取得 (.env ファイル)
+app.get('/api/admin/env', (_req, res) => {
+  try {
+    const envPath = path.resolve(process.cwd(), '.env');
+    let text = '';
+    if (fs.existsSync(envPath)) {
+      text = fs.readFileSync(envPath, 'utf8');
+    }
+    const map = {};
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) {
+        map[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+      }
+    }
+    res.json(map);
+  } catch (err) {
+    console.error('[admin env get] error:', err);
+    res.status(500).json({ error: 'Failed to read .env' });
+  }
+});
+
+// 管理画面API: 環境変数保存 (.env ファイル書き換え)
+app.post('/api/admin/env', (req, res) => {
+  try {
+    const envPath = path.resolve(process.cwd(), '.env');
+    const existing = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+    const lines = [];
+    const seen = new Set();
+    for (const line of existing.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) {
+        lines.push(line);
+        continue;
+      }
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) {
+        const key = trimmed.slice(0, eq).trim();
+        if (req.body[key] !== undefined) {
+          lines.push(`${key}=${req.body[key]}`);
+          seen.add(key);
+        } else {
+          lines.push(line);
+        }
+      }
+    }
+    for (const [key, value] of Object.entries(req.body)) {
+      if (!seen.has(key)) {
+        lines.push(`${key}=${value}`);
+      }
+    }
+    fs.writeFileSync(envPath, lines.join('\n') + '\n', 'utf8');
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[admin env set] error:', err);
+    res.status(500).json({ error: 'Failed to write .env' });
+  }
+});
+
 app.use(express.static(path.resolve(process.cwd(), 'public')));
 
 const httpServer = createServer(app);
@@ -44,9 +198,6 @@ const io = new Server(httpServer, {
     methods: ['GET', 'POST'],
   },
 });
-
-const PORT = process.env.PORT || 3000;
-const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 
 // 簡易IPベースレート制限（1IP/1秒あたり最大20リクエスト）
 const rateLimitMap = new Map();
@@ -341,6 +492,8 @@ io.on('connection', (socket) => {
     console.log(`[disconnect] socket ${socket.id} cleaned up`);
   });
 });
+
+seedDefaultSettings();
 
 httpServer.listen(PORT, () => {
   console.log(`ITOSAN server listening on http://localhost:${PORT}`);

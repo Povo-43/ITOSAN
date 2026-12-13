@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ITOSAN 管理画面</title>
+  <link rel="stylesheet" href="/css/design.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body class="page">
+  <header class="bg-white border-b border-slate-200 px-4 py-3">
+    <div class="flex items-center justify-between">
+      <div class="flex items-center gap-2">
+        <span class="font-semibold text-indigo-600 text-sm tracking-tight">ITOSAN</span>
+        <span class="text-xs bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded">管理</span>
+      </div>
+      <a href="/" class="btn btn-sm btn-secondary">サービス画面へ</a>
+    </div>
+  </header>
+
+  <div class="admin-layout">
+    <nav class="admin-sidebar p-3 bg-slate-50">
+      <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">メニュー</div>
+      <a href="#stats" class="nav-link block px-3 py-2 text-sm text-slate-600 hover:bg-indigo-50 hover:text-indigo-600 rounded mb-1">統計</a>
+      <a href="#settings" class="nav-link block px-3 py-2 text-sm text-slate-600 hover:bg-indigo-50 hover:text-indigo-600 rounded mb-1">設定値編集</a>
+      <a href="#env" class="nav-link block px-3 py-2 text-sm text-slate-600 hover:bg-indigo-50 hover:text-indigo-600 rounded mb-1">環境変数</a>
+      <a href="#maintenance" class="nav-link block px-3 py-2 text-sm text-slate-600 hover:bg-indigo-50 hover:text-indigo-600 rounded">メンテナンス</a>
+    </nav>
+
+    <main class="admin-main">
+      <!-- 統計 -->
+      <section id="stats" class="admin-section">
+        <h2>📊 統計</h2>
+        <div class="admin-kpi-grid">
+          <div class="admin-kpi-card">
+            <div class="admin-kpi-value" id="kpi-total-guests">-</div>
+            <div class="admin-kpi-label">総ゲスト数</div>
+          </div>
+          <div class="admin-kpi-card">
+            <div class="admin-kpi-value" id="kpi-total-rooms">-</div>
+            <div class="admin-kpi-label">総ルーム数</div>
+          </div>
+          <div class="admin-kpi-card">
+            <div class="admin-kpi-value" id="kpi-active-rooms">-</div>
+            <div class="admin-kpi-label">アクティブルーム</div>
+          </div>
+          <div class="admin-kpi-card">
+            <div class="admin-kpi-value" id="kpi-participants">-</div>
+            <div class="admin-kpi-label">現在の参加者</div>
+          </div>
+          <div class="admin-kpi-card">
+            <div class="admin-kpi-value" id="kpi-reports">-</div>
+            <div class="admin-kpi-label">総通報数</div>
+          </div>
+          <div class="admin-kpi-card">
+            <div class="admin-kpi-value" id="kpi-blocks">-</div>
+            <div class="admin-kpi-label">総ブロック数</div>
+          </div>
+          <div class="admin-kpi-card">
+            <div class="admin-kpi-value" id="kpi-new-24h">-</div>
+            <div class="admin-kpi-label">24h新規ゲスト</div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-1.5">
+          <div class="admin-chart-wrap">
+            <canvas id="chart-category"></canvas>
+          </div>
+          <div class="admin-chart-wrap">
+            <canvas id="chart-mode"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- 設定値編集 -->
+      <section id="settings" class="admin-section">
+        <h2>⚙️ 設定値編集</h2>
+        <p class="text-xs text-slate-500 mb-3">サービス動作に関わる数値を編集します。保存後、即座にDBに反映されます。</p>
+        <div id="settings-list">
+          <!-- JS で動的生成 -->
+        </div>
+        <div class="admin-btn-row">
+          <button id="btn-save-settings" class="btn btn-primary">保存</button>
+          <span id="msg-settings" class="text-xs text-slate-500 ml-2"></span>
+        </div>
+      </section>
+
+      <!-- 環境変数 -->
+      <section id="env" class="admin-section">
+        <h2>🔧 環境変数</h2>
+        <p class="text-xs text-slate-500 mb-3">
+          以下はプロセス起動時に読み込まれる環境変数です。変更後はサーバーの再起動が必要です。
+        </p>
+        <div id="env-list">
+          <!-- JS で動的生成 -->
+        </div>
+        <div class="admin-btn-row">
+          <button id="btn-save-env" class="btn btn-primary">保存（.env 書き換え）</button>
+          <span id="msg-env" class="text-xs text-slate-500 ml-2"></span>
+        </div>
+      </section>
+
+      <!-- メンテナンス -->
+      <section id="maintenance" class="admin-section">
+        <h2>🧹 メンテナンス</h2>
+        <div class="admin-btn-row">
+          <button id="btn-clear-empty" class="btn btn-secondary">空ルームを削除</button>
+          <span id="msg-maintenance" class="text-xs text-slate-500 ml-2"></span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/js/admin.js"></script>
+</body>
+</html>
