@@ -35,6 +35,14 @@ const peerConnections = new Map();
 const dataChannels = new Map();
 const remoteAudioElements = new Map();
 
+// WebSocket 音声フォールバック（P2P WebRTC が失敗した場合）
+let wsVoice = null;
+let wsVoiceRoomId = null;
+let wsVoiceParticipants = new Map(); // participantId -> true
+let audioContext = null;
+let scriptProcessor = null;
+let mediaStreamSource = null;
+
 // --- WebRTC 設定 ---
 const iceConfig = {
   iceServers: [
@@ -90,7 +98,13 @@ function createPeerConnection(pid, isInitiator) {
     }
   };
 
-  pc.oniceconnectionstatechange = () => updateConnectionStatus(pid, pc.iceConnectionState);
+  pc.oniceconnectionstatechange = () => {
+    const state = pc.iceConnectionState;
+    updateConnectionStatus(pid, state);
+    if (state === 'failed') {
+      onPeerConnectionFailed(pid);
+    }
+  };
 
   peerConnections.set(pid, pc);
 
@@ -127,6 +141,112 @@ function setupDataChannel(dc, pid) {
   };
   dc.onclose = () => { dataChannels.delete(pid); updateChatSendButtonState(); };
   dataChannels.set(pid, dc);
+}
+
+// --- WebSocket 音声フォールバック ---
+
+function initWsVoice(roomId) {
+  if (wsVoice && wsVoice.readyState === WebSocket.OPEN) return;
+  const wsUrl = new URL(`/ws/voice?room=${encodeURIComponent(roomId)}&pid=${encodeURIComponent(participantId)}`, window.location.origin);
+  wsUrl.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  wsVoice = new WebSocket(wsUrl);
+  wsVoice.binaryType = 'arraybuffer';
+
+  wsVoice.onopen = () => {
+    console.log('[ws/voice] connected');
+    startWsVoiceCapture();
+  };
+
+  wsVoice.onmessage = (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      const view = new DataView(event.data);
+      const senderLen = view.getUint32(0, true);
+      if (senderLen > 0 && senderLen < event.data.byteLength - 4) {
+        const senderId = new TextDecoder().decode(new Uint8Array(event.data, 4, senderLen));
+        const pcm = new Float32Array(event.data, 4 + senderLen);
+        playWsVoicePcm(senderId, pcm);
+      } else {
+        playWsVoicePcm('unknown', new Float32Array(event.data));
+      }
+    }
+  };
+
+  wsVoice.onclose = () => {
+    console.log('[ws/voice] closed');
+    stopWsVoiceCapture();
+    wsVoice = null;
+  };
+
+  wsVoice.onerror = (err) => {
+    console.error('[ws/voice] error:', err);
+  };
+}
+
+function startWsVoiceCapture() {
+  if (!localStream) return;
+  if (!audioContext) {
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  mediaStreamSource = audioContext.createMediaStreamSource(localStream);
+  scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+  mediaStreamSource.connect(scriptProcessor);
+  scriptProcessor.connect(audioContext.destination);
+
+  scriptProcessor.onaudioprocess = (event) => {
+    if (isMuted || !wsVoice || wsVoice.readyState !== WebSocket.OPEN) return;
+    const input = event.inputBuffer;
+    const channelData = input.getChannelData(0);
+    const pcm = new Float32Array(channelData.length);
+    pcm.set(channelData);
+    sendWsVoicePcm(pcm);
+  };
+}
+
+function stopWsVoiceCapture() {
+  if (scriptProcessor) {
+    scriptProcessor.disconnect();
+    scriptProcessor.onaudioprocess = null;
+    scriptProcessor = null;
+  }
+  if (mediaStreamSource) {
+    mediaStreamSource.disconnect();
+    mediaStreamSource = null;
+  }
+}
+
+function sendWsVoicePcm(pcm) {
+  if (!wsVoice || wsVoice.readyState !== WebSocket.OPEN) return;
+  const senderIdBytes = new TextEncoder().encode(participantId);
+  const len = senderIdBytes.length;
+  const buffer = new ArrayBuffer(4 + len + pcm.byteLength);
+  const view = new Uint8Array(buffer);
+  new DataView(buffer).setUint32(0, len, true);
+  view.set(senderIdBytes, 4);
+  view.set(new Uint8Array(pcm.buffer), 4 + len);
+  wsVoice.send(buffer);
+}
+
+function playWsVoicePcm(senderId, pcm) {
+  if (!audioContext) {
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  const buffer = audioContext.createBuffer(1, pcm.length, audioContext.sampleRate);
+  buffer.copyToChannel(pcm, 0);
+  const source = audioContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(audioContext.destination);
+  source.start();
+  source.onended = () => {
+    source.disconnect();
+  };
+}
+
+function onPeerConnectionFailed(pid) {
+  console.log(`[webrtc] P2P failed for ${pid}, switching to WebSocket voice fallback`);
+  if (!wsVoiceRoomId) return;
+  initWsVoice(wsVoiceRoomId);
+  wsVoiceParticipants.set(pid, true);
+  updateConnectionStatus(pid, 'relayed');
 }
 
 // --- 音声再生 ---
@@ -334,6 +454,7 @@ socket.on('connect', () => {
 
 socket.on('joined', (data) => {
   roomInfoEl.textContent = `ルームID: ${data.roomId} / ${data.category} / ${data.mode}`;
+  wsVoiceRoomId = data.roomId;
 });
 
 socket.on('participants-list', (data) => {
@@ -366,6 +487,7 @@ socket.on('participant-left', (data) => {
   if (pc) { pc.close(); peerConnections.delete(data.participantId); }
   const dc = dataChannels.get(data.participantId);
   if (dc) { dc.close(); dataChannels.delete(data.participantId); }
+  wsVoiceParticipants.delete(data.participantId);
   blockedParticipants.delete(data.participantId);
   const audioEl = remoteAudioElements.get(data.participantId);
   if (audioEl) { audioEl.srcObject = null; remoteAudioElements.delete(data.participantId); }
@@ -435,6 +557,9 @@ leaveBtn.addEventListener('click', () => {
     peerConnections.clear();
     for (const dc of dataChannels.values()) dc.close();
     dataChannels.clear();
+    stopWsVoiceCapture();
+    if (wsVoice) { wsVoice.close(); wsVoice = null; }
+    wsVoiceParticipants.clear();
     if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
     socket.emit('leave');
     socket.disconnect();

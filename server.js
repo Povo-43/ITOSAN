@@ -495,6 +495,71 @@ io.on('connection', (socket) => {
 
 seedDefaultSettings();
 
+// --- WebSocket 音声中継サーバー（WebRTC P2P が失敗したクライアント用フォールバック） ---
+import { WebSocketServer } from 'ws';
+
+const wss = new WebSocketServer({ server: httpServer, path: '/ws/voice' });
+
+// ルーム単位のクライアント管理: roomId -> Set<ws>
+const voiceRooms = new Map();
+
+function getVoiceClients(roomId) {
+  if (!voiceRooms.has(roomId)) {
+    voiceRooms.set(roomId, new Set());
+  }
+  return voiceRooms.get(roomId);
+}
+
+function removeVoiceClient(ws) {
+  for (const [roomId, clients] of voiceRooms.entries()) {
+    if (clients.has(ws)) {
+      clients.delete(ws);
+      if (clients.size === 0) {
+        voiceRooms.delete(roomId);
+      }
+      break;
+    }
+  }
+}
+
+wss.on('connection', (ws, req) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const roomId = url.searchParams.get('room');
+  const participantId = url.searchParams.get('pid');
+
+  if (!roomId || !participantId) {
+    ws.close(1008, 'Missing room or participant id');
+    return;
+  }
+
+  const clients = getVoiceClients(roomId);
+  clients.add(ws);
+
+  ws.roomId = roomId;
+  ws.participantId = participantId;
+
+  console.log(`[ws/voice] participant ${participantId} joined room ${roomId} (${clients.size} clients)`);
+
+  ws.on('message', (message) => {
+    // 同じルームの他クライアントにブロードキャスト（送信者にはエコーしない）
+    for (const client of clients) {
+      if (client !== ws && client.readyState === WebSocket.OPEN) {
+        client.send(message);
+      }
+    }
+  });
+
+  ws.on('close', () => {
+    removeVoiceClient(ws);
+    console.log(`[ws/voice] participant ${participantId} left room ${roomId}`);
+  });
+
+  ws.on('error', (err) => {
+    console.error(`[ws/voice] error for ${participantId}:`, err.message);
+  });
+});
+
 httpServer.listen(PORT, () => {
   console.log(`ITOSAN server listening on http://localhost:${PORT}`);
+  console.log(`WebSocket voice relay at ws://localhost:${PORT}/ws/voice`);
 });
