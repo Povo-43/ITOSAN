@@ -39,7 +39,7 @@ const remoteAudioElements = new Map();
 let wsVoice = null;
 let wsVoiceRoomId = null;
 let audioContext = null;
-let scriptProcessor = null;
+let workletNode = null;
 let mediaStreamSource = null;
 
 // --- WebRTC 設定 ---
@@ -181,31 +181,51 @@ function initWsVoice(roomId) {
   };
 }
 
-function startWsVoiceCapture() {
+const voiceWorkletCode = `
+class VoiceRelayProcessor extends AudioWorkletProcessor {
+  process(inputs, outputs, parameters) {
+    const input = inputs[0];
+    if (input && input[0]) {
+      // ゼロコピーでメインスレッドへ転送
+      this.port.postMessage({ buffer: input[0].buffer }, [input[0].buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('voice-relay-processor', VoiceRelayProcessor);
+`;
+
+async function startWsVoiceCapture() {
   if (!localStream) return;
   if (!audioContext) {
     audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioContext.state === 'suspended') {
+      await audioContext.resume();
+    }
   }
   mediaStreamSource = audioContext.createMediaStreamSource(localStream);
-  scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
-  mediaStreamSource.connect(scriptProcessor);
-  scriptProcessor.connect(audioContext.destination);
 
-  scriptProcessor.onaudioprocess = (event) => {
-    if (isMuted || !wsVoice || wsVoice.readyState !== WebSocket.OPEN) return;
-    const input = event.inputBuffer;
-    const channelData = input.getChannelData(0);
-    const pcm = new Float32Array(channelData.length);
-    pcm.set(channelData);
-    sendWsVoicePcm(pcm);
-  };
+  if (!workletNode) {
+    const blob = new Blob([voiceWorkletCode], { type: 'application/javascript' });
+    const url = URL.createObjectURL(blob);
+    await audioContext.audioWorklet.addModule(url);
+    workletNode = new AudioWorkletNode(audioContext, 'voice-relay-processor');
+    workletNode.port.onmessage = (event) => {
+      if (isMuted || !wsVoice || wsVoice.readyState !== WebSocket.OPEN) return;
+      const pcm = new Float32Array(event.data.buffer);
+      sendWsVoicePcm(pcm);
+    };
+  }
+
+  mediaStreamSource.connect(workletNode);
+  workletNode.connect(audioContext.destination);
 }
 
 function stopWsVoiceCapture() {
-  if (scriptProcessor) {
-    scriptProcessor.disconnect();
-    scriptProcessor.onaudioprocess = null;
-    scriptProcessor = null;
+  if (workletNode) {
+    workletNode.disconnect();
+    workletNode.port.onmessage = null;
+    workletNode = null;
   }
   if (mediaStreamSource) {
     mediaStreamSource.disconnect();
